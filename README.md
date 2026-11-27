@@ -4,11 +4,12 @@
 [![macOS](https://github.com/mtantaoui/simdly/actions/workflows/macos.yml/badge.svg)](https://github.com/mtantaoui/simdly/actions/workflows/macos.yml)
 [![Windows](https://github.com/mtantaoui/simdly/actions/workflows/windows.yml/badge.svg)](https://github.com/mtantaoui/simdly/actions/workflows/windows.yml)
 
-SIMD implementations of mathematical functions for Rust, with a documented
-worst-case ULP bound for every function.
+SIMD implementations of mathematical functions and matrix multiplication
+for Rust, with a documented worst-case error bound for every function.
 
 > **Status:** early development. Element-wise arithmetic, comparisons (like
-> NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices are implemented; see
+> NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, and matrix
+> products of row-major matrices, are implemented; see
 > [Implementation status](#implementation-status).
 
 ```rust
@@ -23,6 +24,11 @@ use simdly::SliceMath;
 
 let d = a.sub(&b).abs();  // [3.0, 3.0, 3.0]
 let e = a.sub_scalar(1.0); // [0.0, 1.0, 2.0]
+
+use simdly::SliceMatMul;
+
+// A (1 × 3) · B (3 × 1), row-major.
+let f = a.matmul(&b, 1, 3, 1); // [32.0]
 ```
 
 ## Implementation status
@@ -69,6 +75,7 @@ SSE4.1, then scalar).
 | `cos`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `tan`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `sqrt`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
+| Matrix product: `matmul`, `matmul_into`, `matmul_add_into` | ✅ | ✅ | ✅  | ✅   | ✅   | ✅     |
 
 The [book](book/) explains the maths behind each function and collects the
 benchmarks (`mdbook serve book`).
@@ -109,8 +116,8 @@ RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release        # SSE4.1
 | Feature | Default | Enables                                         |
 |---------|---------|-------------------------------------------------|
 | `std`   | yes     | runtime CPU detection; implies `alloc`          |
-| `alloc` | via `std` | `Vec`-returning slice APIs (`SliceExt::add`, …) |
-| `rayon` | no      | `ParSliceMath`, `ParSliceExt`: `par_sin`, `par_add`, … on several threads; implies `std` |
+| `alloc` | via `std` | `Vec`-returning slice APIs (`SliceExt::add`, …), matrix products (`SliceMatMul`) |
+| `rayon` | no      | `ParSliceMath`, `ParSliceExt`, `ParSliceMatMul`: `par_sin`, `par_add`, `par_matmul`, … on several threads; implies `std` |
 
 With `default-features = false` the crate is `no_std`.
 
@@ -126,6 +133,11 @@ let x: Vec<f32> = (0..4_000_000).map(|i| i as f32 * 1e-3).collect();
 let s = x.par_sin();
 let t = x.par_add(&s);
 ```
+
+Matrix products have `par_matmul`, `par_matmul_into` and
+`par_matmul_add_into`, which share each packed block of the right matrix
+between rayon's threads above `PARALLEL_MATMUL_THRESHOLD` (128³
+multiply-adds), again with the same results bit for bit.
 
 ## License
 

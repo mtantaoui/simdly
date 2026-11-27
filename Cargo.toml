@@ -5,12 +5,12 @@ edition = "2024"
 # 1.89 stabilised the AVX-512 intrinsics.
 rust-version = "1.89"
 authors = ["Mahdi Tantaoui <mohamedalmahdi.tantaoui@gmail.com>"]
-description = "SIMD implementations of mathematical functions for Rust (SSE4.1, AVX2, AVX-512, NEON, WebAssembly SIMD) with documented worst-case ULP bounds."
+description = "SIMD implementations of mathematical functions and matrix multiplication for Rust (SSE4.1, AVX2, AVX-512, NEON, WebAssembly SIMD) with documented error bounds."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mtantaoui/simdly"
 documentation = "https://docs.rs/simdly"
 readme = "README.md"
-keywords = ["simd", "math", "avx", "neon", "vector"]
+keywords = ["simd", "math", "avx", "matrix", "gemm"]
 categories = ["mathematics", "hardware-support", "no-std"]
 # Allow-list: anything not named here (book/, .github/, tools) stays out of
 # the published package.
@@ -40,10 +40,13 @@ rayon = { version = "1.10", optional = true }
 # `erf`'s scalar baseline and `f32` reference: `std` has no `erf`.
 libm = "0.2.16"
 
-# The benchmarks' only dependency. Not for wasm: criterion needs rayon, which
+# The benchmarks' dependencies. Not for wasm: criterion needs rayon, which
 # does not build there, and the tests must.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
+# The matrix-product benchmark's baseline. `std` enables faer's x86 kernels
+# (private-gemm-x86), which it uses by default.
+faer = { version = "0.24", default-features = false, features = ["std", "rayon"] }
 
 # One benchmark per public operation, against the plain scalar loop a user
 # would write instead.
@@ -66,6 +69,11 @@ name = "math"
 harness = false
 required-features = ["alloc"]
 
+[[bench]]
+name = "matmul"
+harness = false
+required-features = ["alloc"]
+
 [[example]]
 name = "arithmetic"
 required-features = ["alloc"]
@@ -76,6 +84,10 @@ required-features = ["alloc"]
 
 [[example]]
 name = "math"
+required-features = ["alloc"]
+
+[[example]]
+name = "matmul"
 required-features = ["alloc"]
 
 [[example]]

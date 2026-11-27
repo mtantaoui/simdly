@@ -1,7 +1,10 @@
 //! Register layer: one SIMD vector type per (ISA, element type) pair, all
-//! implementing [`SimdVector`].
+//! implementing [`SimdVector`]; `f32` and `f64` implement it too, as one-lane
+//! registers for the scalar backend.
 
 #![allow(dead_code, reason = "used once the slice drivers land")]
+
+mod scalar;
 
 cfg_x86! {
     pub(crate) mod avx2;

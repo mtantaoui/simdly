@@ -1,7 +1,7 @@
 //! # simdly
 //!
-//! Element-wise maths on `f32` and `f64` slices with SIMD instructions, and a
-//! documented worst-case error, in ULPs, for every function.
+//! Element-wise maths and matrix products on `f32` and `f64` slices with SIMD
+//! instructions, and a documented worst-case error for every function.
 //!
 //! ## Example
 //!
@@ -24,7 +24,8 @@
 //! Arithmetic and comparisons are in [`SliceExt`], the math functions in
 //! [`SliceMath`]. Each function returns a new `Vec` (with the `alloc`
 //! feature, on by default) and has an in-place variant (`_assign` for
-//! arithmetic, `_in_place` for math).
+//! arithmetic, `_in_place` for math). Matrix products of row-major matrices
+//! are in [`SliceMatMul`] (with `alloc`).
 //!
 //! ## Functions
 //!
@@ -40,9 +41,10 @@
 //! | Hyperbolic                   | `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`                              |
 //! | Remainders                   | `fmod` `remainder`, and with one divisor: `fmod_scalar` `remainder_scalar` |
 //! | Special and activation       | `erf` `gelu` `sigmoid` `log_sigmoid` `softplus`                           |
+//! | Matrix product               | `matmul` `matmul_into` `matmul_add_into` ([`SliceMatMul`])                 |
 //!
 //! Each function's page in [`SliceMath`] gives its error bound and special
-//! values.
+//! values; [`SliceMatMul`] gives the matrix product's.
 //!
 //! ## Backends
 //!
@@ -65,10 +67,12 @@
 //! ## Cargo features
 //!
 //! - `std` *(default)* — runtime CPU detection; implies `alloc`.
-//! - `alloc` — `Vec`-returning slice APIs ([`SliceExt`]'s `add`, …).
-//! - `rayon` — [`ParSliceMath`] and [`ParSliceExt`]: the math functions,
-//!   arithmetic and comparisons on several threads (`par_sin`, `par_add`,
-//!   …) for long slices; implies `std`.
+//! - `alloc` — `Vec`-returning slice APIs ([`SliceExt`]'s `add`, …) and
+//!   [`SliceMatMul`].
+//! - `rayon` — [`ParSliceMath`], [`ParSliceExt`] and [`ParSliceMatMul`]: the
+//!   math functions, arithmetic, comparisons and matrix products on several
+//!   threads (`par_sin`, `par_add`, `par_matmul`, …) for long slices and
+//!   large matrices; implies `std`.
 //!
 //! Without default features the crate is `no_std`.
 //!
@@ -77,7 +81,12 @@
 #![cfg_attr(
     not(feature = "rayon"),
     doc = "[`ParSliceMath`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceMath.html",
-    doc = "[`ParSliceExt`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceExt.html"
+    doc = "[`ParSliceExt`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceExt.html",
+    doc = "[`ParSliceMatMul`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceMatMul.html"
+)]
+#![cfg_attr(
+    not(feature = "alloc"),
+    doc = "[`SliceMatMul`]: https://docs.rs/simdly/latest/simdly/trait.SliceMatMul.html"
 )]
 #![no_std]
 
@@ -93,12 +102,18 @@ mod macros;
 
 mod detect;
 mod math;
+#[cfg(feature = "alloc")]
+mod matmul;
 mod ops;
 
 pub use detect::{Backend, backend};
 pub use math::SliceMath;
 #[cfg(feature = "rayon")]
 pub use math::par::ParSliceMath;
+#[cfg(feature = "alloc")]
+pub use matmul::SliceMatMul;
+#[cfg(feature = "rayon")]
+pub use matmul::par::{PARALLEL_MATMUL_THRESHOLD, ParSliceMatMul};
 pub use ops::SliceExt;
 #[cfg(feature = "rayon")]
 pub use ops::par::ParSliceExt;
@@ -119,9 +134,7 @@ pub(crate) const PARALLEL_EXT_THRESHOLD: usize = 2 * PARALLEL_SIMD_THRESHOLD;
 #[cfg(feature = "rayon")]
 pub(crate) const PARALLEL_CHUNK_SIZE: usize = 16_384;
 
-cfg_simd! {
-    mod simd;
-}
+mod simd;
 
 #[cfg(test)]
 mod testing;

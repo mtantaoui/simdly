@@ -55,7 +55,7 @@ use cbrt::Cbrt;
 use ceil::Ceil;
 use erf::Erf;
 use exp::Exp;
-use float::Float;
+pub(crate) use float::Float;
 use floor::Floor;
 use fmod::Fmod;
 use gelu::Gelu;

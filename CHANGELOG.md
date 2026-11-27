@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SliceMatMul`: matrix products of row-major `f32` and `f64` matrices in
+  slices, `matmul` (returning a `Vec`), `matmul_into` (overwrites, never
+  reads the output) and `matmul_add_into` (adds to it); needs `alloc`. Each
+  element is within `k·ε·Σ|a·b|` of the exact sum, checked against a
+  double-double reference on every backend. The BLIS algorithm written once
+  over the register type, with an `MR × NR` register-tile kernel per
+  backend (AVX2: 16 × 6 `f32`, 8 × 6 `f64`; AVX-512: 32 × 12, 16 × 12;
+  NEON: 16 × 6, 8 × 6; SSE4.1 and wasm: 8 × 4, 4 × 4; scalar 4 × 4),
+  packing into 64-byte-aligned blocks sized from the L2 and L3 caches
+  (CPUID on `x86_64`, after the `gemm` crate's model; `kc` fixed at 512 so
+  results do not depend on the caches), and shortcuts without packing for
+  small products and for matrix–vector products. Single-threaded on a
+  Core Ultra 7 155H (AVX2), within a few percent of faer 0.24 from 16³ to
+  2048³ (about 133 `f32` / 64 `f64` GFLOP/s, 87 % of peak), 1.4–1.5×
+  faster on matrix–vector products, 1.0× (`f32`) and 0.9× (`f64`) at 8³.
+- `ParSliceMatMul` (`rayon` feature): `par_matmul`, `par_matmul_into`,
+  `par_matmul_add_into`, above `PARALLEL_MATMUL_THRESHOLD` (128³
+  multiply-adds), with the same results bit for bit as single-threaded.
+  Each packed block of the right matrix is packed once and shared by the
+  threads; one barrier per pass over `k`.
+- `examples/matmul.rs`, `benches/matmul.rs` (against faer 0.24, a new
+  dev-dependency), and a book page.
+
 ## [0.1.2] - 2026-11-15
 
 ### Added
