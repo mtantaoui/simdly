@@ -1,7 +1,7 @@
 # Introduction
 
-simdly computes element-wise maths on `f32` and `f64` slices with SIMD
-instructions: SSE4.1, AVX2 and AVX-512 on `x86_64`, NEON on `aarch64`,
+simdly computes element-wise maths, and products of row-major matrices, on
+`f32` and `f64` slices with SIMD instructions: SSE4.1, AVX2 and AVX-512 on `x86_64`, NEON on `aarch64`,
 WebAssembly SIMD on `wasm32`, and a
 scalar fallback everywhere else.
 
@@ -13,8 +13,9 @@ let angles = x.acos();      // [π, 2π/3, π/2, π/3, 0]
 let sum = x.add(&angles);
 ```
 
-Every function documents a worst-case error in
-[ULPs](./accuracy.md), and the same bound holds on every backend.
+Every element-wise function documents a worst-case error in
+[ULPs](./accuracy.md), and the same bound holds on every backend; the matrix
+product has a [relative bound](./functions/matmul.md) of the classic form.
 
 This book covers:
 

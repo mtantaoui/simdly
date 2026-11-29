@@ -7,10 +7,10 @@
 SIMD implementations of mathematical functions and matrix multiplication
 for Rust, with a documented worst-case error bound for every function.
 
-> **Status:** early development. Element-wise arithmetic, comparisons (like
-> NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, and matrix
-> products of row-major matrices, are implemented; see
-> [Implementation status](#implementation-status).
+simdly provides element-wise arithmetic, comparisons (like
+NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, and matrix
+products of row-major matrices, on every backend; see
+[Supported operations](#supported-operations).
 
 ```rust
 use simdly::SliceExt;
@@ -31,9 +31,9 @@ use simdly::SliceMatMul;
 let f = a.matmul(&b, 1, 3, 1); // [32.0]
 ```
 
-## Implementation status
+## Supported operations
 
-For `f32` and `f64`. ✅ implemented, 🚧 planned. An operation without a SIMD
+For `f32` and `f64`; ✅ marks a SIMD implementation. An operation without a SIMD
 backend still works everywhere: it runs on the next one available (AVX2,
 SSE4.1, then scalar).
 
