@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-29
+
 ### Added
 
 - `SliceMatMul`: matrix products of row-major `f32` and `f64` matrices in
@@ -227,7 +229,8 @@ First release.
 - `SliceMath::sqrt` and `sqrt_in_place`, correctly rounded on every backend;
   without `std`, the scalar fallback computes it exactly with integers.
 
-[Unreleased]: https://github.com/mtantaoui/simdly/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/mtantaoui/simdly/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/mtantaoui/simdly/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/mtantaoui/simdly/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/mtantaoui/simdly/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mtantaoui/simdly/releases/tag/v0.1.0
