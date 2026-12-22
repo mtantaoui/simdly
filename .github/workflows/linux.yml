@@ -68,7 +68,7 @@ jobs:
           key: ${{ matrix.name }}
       - name: Set up Intel SDE
         if: matrix.sde
-        uses: petarpetrovt/setup-sde@v6.0
+        uses: petarpetrovt/setup-sde@v7.0
       - name: Route cargo test through SDE
         if: matrix.sde
         run: echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$SDE_PATH/sde64 -spr --" >> "$GITHUB_ENV"
