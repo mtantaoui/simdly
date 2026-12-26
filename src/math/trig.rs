@@ -33,18 +33,25 @@
 #![allow(clippy::excessive_precision, reason = "fdlibm's constants, verbatim")]
 
 use super::atan::{k, ks};
-use super::float::{Element, Float, WideFn, Widen, two_sum};
+use super::float::{Element, Float, WideFn, WideFnN, Widen, two_sum};
+use crate::reduce::{Kernel, Reduce};
+use crate::simd::SimdVector;
 
 /// A lane type with a sine, a cosine and a tangent.
 pub(crate) trait Trig {
     fn sin(self) -> Self;
     fn cos(self) -> Self;
     fn tan(self) -> Self;
+    /// `(sin, cos)`, the same bits as the two functions.
+    fn sin_cos(self) -> (Self, Self)
+    where
+        Self: Sized;
 }
 
 /// `F` for the lane types of one element type.
 pub(crate) trait TrigKernel<V> {
     fn trig<F: TrigFn>(x: V) -> V;
+    fn sin_cos(x: V) -> (V, V);
 }
 
 /// No closures or `impl Fn`: see [`acos`](super::acos).
@@ -66,6 +73,11 @@ where
     fn tan(self) -> Self {
         V::Elem::trig::<TanFn>(self)
     }
+
+    #[inline(always)]
+    fn sin_cos(self) -> (Self, Self) {
+        V::Elem::sin_cos(self)
+    }
 }
 
 impl<V: Widen> TrigKernel<V> for f32 {
@@ -73,12 +85,23 @@ impl<V: Widen> TrigKernel<V> for f32 {
     fn trig<F: TrigFn>(x: V) -> V {
         x.via_f64::<TrigF32<F>>()
     }
+
+    #[inline(always)]
+    fn sin_cos(x: V) -> (V, V) {
+        let [s, c] = x.via_f64_n::<SinCosF32, 2>();
+        (s, c)
+    }
 }
 
 impl<V: Float<Elem = f64>> TrigKernel<V> for f64 {
     #[inline(always)]
     fn trig<F: TrigFn>(x: V) -> V {
         trig_f64::<V, F>(x)
+    }
+
+    #[inline(always)]
+    fn sin_cos(x: V) -> (V, V) {
+        sin_cos_f64(x)
     }
 }
 
@@ -166,33 +189,68 @@ fn by_quadrant<V: Float, const COS: bool>(n: V, s: V, c: V) -> V {
     )
 }
 
+/// `(sin x, cos x)`: [`by_quadrant`] for both.
+#[inline(always)]
+fn by_quadrant_both<V: Float>(n: V, s: V, c: V) -> (V, V) {
+    let [quarter, one, two, four] = ks(n, [0.25, 1.0, 2.0, 4.0].map(V::Elem::from_f32));
+    let q = n - four * (n * quarter).floor();
+    let (q0, q1, q2) = (q.lt(one), q.eq(one), q.eq(two));
+    let (minus_s, minus_c) = (-s, -c);
+    (
+        V::select(q1, c, V::select(q2, minus_s, V::select(q0, s, minus_c))),
+        V::select(q1, minus_s, V::select(q2, minus_c, V::select(q0, c, s))),
+    )
+}
+
 /// `F` of an `f32` input, in `f64`: the `f32` kernel.
 struct TrigF32<F>(core::marker::PhantomData<F>);
 
 impl<F: TrigFn> WideFn for TrigF32<F> {
     #[inline(always)]
     fn call<W: Float<Elem = f64>>(x: W) -> W {
-        // musl e_rem_pio2f.c: π/2 = PIO2_1 (25 bits) + PIO2_1T.
-        const PIO2_1: f64 = 1.570_796_310_901_641_845_70e0;
-        const PIO2_1T: f64 = 1.589_325_477_352_819_669_16e-8;
-        /// `2^28·π/2` as an `f32` (`0x4dc90fdb`): from here on,
-        /// [`reduce_f32_big`].
-        const LIMIT: f64 = 421_657_440.0;
-
-        let [inv_pio2, toint, pio2_1, pio2_1t, limit] =
-            ks(x, [INV_PIO2, TOINT, PIO2_1, PIO2_1T, LIMIT]);
-        let n = x.mul_add(inv_pio2, toint) - toint;
-        let y = (-n).mul_add(pio2_1t, (-n).mul_add(pio2_1, x));
         let ax = x.abs();
-        let big = ax.ge(limit);
-        let (n, y) = if W::any(big) {
-            let (nb, yb) = reduce_f32_big(x, ax);
-            (W::select(big, nb, n), W::select(big, yb, y))
-        } else {
-            (n, y)
-        };
-        let r = F::from_f32(n, y);
-        special::<_, F>(x, ax, r)
+        let (n, y) = reduce_f32(x, ax);
+        special::<_, F>(x, ax, F::from_f32(n, y))
+    }
+}
+
+/// `[sin x, cos x]` of an `f32` input, in `f64`: [`TrigF32`] for both, with one
+/// reduction and one evaluation of the polynomials.
+struct SinCosF32;
+
+impl WideFnN<2> for SinCosF32 {
+    #[inline(always)]
+    fn call<W: Float<Elem = f64>>(x: W) -> [W; 2] {
+        let ax = x.abs();
+        let (n, y) = reduce_f32(x, ax);
+        let (sin, cos) = by_quadrant_both(n, sin_f32_kernel(y), cos_f32_kernel(y));
+        [
+            special::<_, SinFn>(x, ax, sin),
+            special::<_, CosFn>(x, ax, cos),
+        ]
+    }
+}
+
+/// `x = n·π/2 + y` for an `f32` value `x`, with `ax = |x|`.
+#[inline(always)]
+fn reduce_f32<W: Float<Elem = f64>>(x: W, ax: W) -> (W, W) {
+    // musl e_rem_pio2f.c: π/2 = PIO2_1 (25 bits) + PIO2_1T.
+    const PIO2_1: f64 = 1.570_796_310_901_641_845_70e0;
+    const PIO2_1T: f64 = 1.589_325_477_352_819_669_16e-8;
+    /// `2^28·π/2` as an `f32` (`0x4dc90fdb`): from here on,
+    /// [`reduce_f32_big`].
+    const LIMIT: f64 = 421_657_440.0;
+
+    let [inv_pio2, toint, pio2_1, pio2_1t, limit] =
+        ks(x, [INV_PIO2, TOINT, PIO2_1, PIO2_1T, LIMIT]);
+    let n = x.mul_add(inv_pio2, toint) - toint;
+    let y = (-n).mul_add(pio2_1t, (-n).mul_add(pio2_1, x));
+    let big = ax.ge(limit);
+    if W::any(big) {
+        let (nb, yb) = reduce_f32_big(x, ax);
+        (W::select(big, nb, n), W::select(big, yb, y))
+    } else {
+        (n, y)
     }
 }
 
@@ -372,6 +430,37 @@ fn two_over_pi_128(off: usize) -> u128 {
 /// The `f64` kernel.
 #[inline(always)]
 fn trig_f64<V: Float<Elem = f64>, F: TrigFn>(x: V) -> V {
+    let ax = x.abs();
+    let (n, y0, y1) = reduce_f64(x, ax);
+    conclude_f64::<_, F>(x, ax, F::from_f64(n, y0, y1))
+}
+
+/// [`trig_f64`] for `sin` and `cos`, with one reduction and one evaluation of
+/// the polynomials.
+#[inline(always)]
+fn sin_cos_f64<V: Float<Elem = f64>>(x: V) -> (V, V) {
+    let ax = x.abs();
+    let (n, y0, y1) = reduce_f64(x, ax);
+    let (sin, cos) = by_quadrant_both(n, sin_f64_kernel(y0, y1), cos_f64_kernel(y0, y1));
+    (
+        conclude_f64::<_, SinFn>(x, ax, sin),
+        conclude_f64::<_, CosFn>(x, ax, cos),
+    )
+}
+
+/// `2^33`: from here on, [`reduce`] (see [`reduce_mid`]).
+const LIMIT_MID: f32 = 8_589_934_592.0;
+
+/// `F(x)` from `r`, which is right for finite `ax = |x| < 2^33`.
+#[inline(always)]
+fn conclude_f64<V: Float<Elem = f64>, F: TrigFn>(x: V, ax: V, r: V) -> V {
+    let r = finish(x, ax.ge(k(x, LIMIT_MID)), r, f64_large::<F>);
+    special::<_, F>(x, ax, r)
+}
+
+/// `x = n·π/2 + y0 + y1` for `ax = |x| < 2^33`.
+#[inline(always)]
+fn reduce_f64<V: Float<Elem = f64>>(x: V, ax: V) -> (V, V, V) {
     // musl e_rem_pio2.c: π/2 = PIO2_1 + PIO2_2 + PIO2_3 + PIO2_3T, each
     // PIO2_i with trailing zeros so that n·PIO2_i is exact.
     const PIO2_1: f64 = 1.570_796_326_734_125_614_17e0;
@@ -381,21 +470,8 @@ fn trig_f64<V: Float<Elem = f64>, F: TrigFn>(x: V) -> V {
     const PIO2_3T: f64 = 8.478_427_660_368_899_569_97e-32;
     /// `2^20·π/2` (`0x413921fb` high word): from here on, [`reduce_mid`].
     const LIMIT: f64 = f64::from_bits(0x4139_21fb_0000_0000);
-    /// `2^33`: from here on, [`reduce`] (see [`reduce_mid`]).
-    const LIMIT_MID: f64 = 8_589_934_592.0;
 
-    let [
-        inv_pio2,
-        toint,
-        p1,
-        p2,
-        p2t,
-        p3,
-        p3t,
-        limit,
-        limit_mid,
-        two_m49,
-    ] = ks(
+    let [inv_pio2, toint, p1, p2, p2t, p3, p3t, limit, two_m49] = ks(
         x,
         [
             INV_PIO2,
@@ -406,7 +482,6 @@ fn trig_f64<V: Float<Elem = f64>, F: TrigFn>(x: V) -> V {
             PIO2_3,
             PIO2_3T,
             LIMIT,
-            LIMIT_MID,
             f64::from_bits((1023 - 49) << 52),
         ],
     );
@@ -423,7 +498,7 @@ fn trig_f64<V: Float<Elem = f64>, F: TrigFn>(x: V) -> V {
     // Round 3 drops round 2's error, which is exact only after heavy
     // cancellation: musl's condition, more than 49 bits lost. Rare: only
     // computed for registers that need it.
-    let deep = y0.abs().lt(x.abs() * two_m49);
+    let deep = y0.abs().lt(ax * two_m49);
     let (y0, y1) = if V::any(deep) {
         let w3 = n * p3;
         let r3 = r - w3;
@@ -435,17 +510,13 @@ fn trig_f64<V: Float<Elem = f64>, F: TrigFn>(x: V) -> V {
         (y0, y1)
     };
 
-    let ax = x.abs();
     let mid = ax.ge(limit);
-    let (y0, y1) = if V::any(mid) {
+    if V::any(mid) {
         let (m0, m1) = reduce_mid(x, n);
-        (V::select(mid, m0, y0), V::select(mid, m1, y1))
+        (n, V::select(mid, m0, y0), V::select(mid, m1, y1))
     } else {
-        (y0, y1)
-    };
-    let r = F::from_f64(n, y0, y1);
-    let r = finish(x, ax.ge(limit_mid), r, f64_large::<F>);
-    special::<_, F>(x, ax, r)
+        (n, y0, y1)
+    }
 }
 
 /// musl k_sin.c: `sin(y0 + y1)` for `|y0 + y1| ≤ π/4`.
@@ -726,9 +797,72 @@ pub(crate) fn reduce(x: f64) -> (f64, f64, f64) {
     }
 }
 
+/// `sin[i], cos[i] = sin x[i], cos x[i]`: the loop of
+/// [`sin_cos_into`](crate::SliceMath::sin_cos_into).
+pub(crate) struct SinCos<'a, T> {
+    x: &'a [T],
+    sin: &'a mut [T],
+    cos: &'a mut [T],
+}
+
+impl<'a, T> SinCos<'a, T> {
+    /// # Panics
+    ///
+    /// If the slices have different lengths.
+    #[inline(always)]
+    pub(crate) fn new(x: &'a [T], sin: &'a mut [T], cos: &'a mut [T]) -> Self {
+        assert_eq!(x.len(), sin.len(), "length mismatch");
+        assert_eq!(x.len(), cos.len(), "length mismatch");
+        Self { x, sin, cos }
+    }
+}
+
+impl<T> Kernel<T> for SinCos<'_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn run<V, const R: usize>(self)
+    where
+        V: SimdVector<Scalar = T> + Reduce<Elem = T>,
+        T: Element + SimdVector<Scalar = T> + Float<Elem = T>,
+    {
+        let len = self.x.len();
+        let (x, sin, cos) = (
+            self.x.as_ptr(),
+            self.sin.as_mut_ptr(),
+            self.cos.as_mut_ptr(),
+        );
+        let full = len - len % V::LANES;
+        let mut i = 0;
+        while i < full {
+            // SAFETY: the caller guarantees the ISA; the slices hold `len`
+            // elements, and `i + LANES <= len`.
+            unsafe {
+                let (s, c) = V::load(x.add(i)).sin_cos();
+                s.store(sin.add(i));
+                c.store(cos.add(i));
+            }
+            i += V::LANES;
+        }
+        let tail = len - full;
+        if tail > 0 {
+            // SAFETY: the caller guarantees the ISA; `tail < LANES` elements
+            // remain in each slice from `full`.
+            unsafe {
+                let (s, c) = V::load_partial(x.add(full), tail).sin_cos();
+                s.store_partial(sin.add(full), tail);
+                c.store_partial(cos.add(full), tail);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::math::{CosOp, MathElement, SinOp, TanOp, UnaryOp};
+    use super::{Kernel, Reduce, SimdVector, SinCos};
+    use crate::math::{CosOp, Element, Float, MathElement, SinOp, TanOp, UnaryOp};
+    use crate::reduce::ReduceElement;
+    use crate::testing::assert_same;
     use crate::testing::dd::{cos_dd, sin_dd, tan_dd};
     use crate::testing::{TestFloat, assert_exact, assert_ulps_dd, assert_ulps_every_f32, samples};
     use std::vec::Vec;
@@ -788,6 +922,77 @@ mod tests {
     fn tan_within_1_ulp() {
         assert_ulps_dd::<f32, TanOp>("tan", &inputs(), tan_dd, 1.0);
         assert_ulps_dd::<f64, TanOp>("tan", &inputs(), tan_dd, 1.0);
+    }
+
+    /// What [`SinCos`] writes, on every backend, between elements that must
+    /// not change.
+    fn sin_cos<T: ReduceElement + TestFloat>(x: &[T]) -> Vec<(&'static str, Vec<T>, Vec<T>)> {
+        const GUARD: usize = 17;
+        struct Guarded<'a, T>(&'a [T]);
+
+        impl<T: TestFloat + Element> Kernel<T> for Guarded<'_, T> {
+            type Output = (Vec<T>, Vec<T>);
+
+            #[inline(always)]
+            unsafe fn run<V, const R: usize>(self) -> Self::Output
+            where
+                V: SimdVector<Scalar = T> + Reduce<Elem = T>,
+                T: Element + SimdVector<Scalar = T> + Float<Elem = T>,
+            {
+                let len = self.0.len();
+                let guard = <T as TestFloat>::from_f64(7.0);
+                let mut sin = std::vec![guard; len + GUARD];
+                let mut cos = sin.clone();
+                // SAFETY: the caller guarantees the ISA.
+                unsafe { SinCos::new(self.0, &mut sin[..len], &mut cos[..len]).run::<V, R>() };
+                for out in [&mut sin, &mut cos] {
+                    assert!(out[len..].iter().all(|g| g.to_f64() == 7.0), "len {len}");
+                    out.truncate(len);
+                }
+                (sin, cos)
+            }
+        }
+        T::run_every_backend(|| Guarded(x))
+            .into_iter()
+            .map(|(backend, (sin, cos))| (backend, sin, cos))
+            .collect()
+    }
+
+    /// `sin_cos` gives the bits of `sin` and `cos` on every backend, so their
+    /// bounds, checked above, are its bounds too.
+    #[test]
+    fn sin_cos_is_sin_and_cos() {
+        fn check<T: ReduceElement + MathElement + TestFloat>(x: &[T]) {
+            let sin = T::every_backend::<SinOp>(x);
+            let cos = T::every_backend::<CosOp>(x);
+            let got = sin_cos(x);
+            assert_eq!(got.len(), sin.len());
+            for (((backend, s, c), sin), cos) in got.into_iter().zip(sin).zip(cos) {
+                assert_eq!((backend, backend), (sin.0, cos.0));
+                let what = std::format!("sin_cos {} {backend} len {}", T::NAME, x.len());
+                assert_same(&s, &sin.1, &what);
+                assert_same(&c, &cos.1, &what);
+            }
+        }
+        fn check_type<T: ReduceElement + MathElement + TestFloat>() {
+            let mut x = inputs::<T>();
+            x.extend(
+                [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]
+                    .map(<T as TestFloat>::from_f64),
+            );
+            check(&x);
+            for len in 0..=40 {
+                check(&x[x.len() - len..]);
+            }
+        }
+        check_type::<f32>();
+        check_type::<f64>();
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn sin_cos_length_mismatch_panics() {
+        SinCos::new(&[1.0_f32; 3], &mut [0.0; 3], &mut [0.0; 2]);
     }
 
     /// The exact reduction, through the references, to `2^−74` (its bound,

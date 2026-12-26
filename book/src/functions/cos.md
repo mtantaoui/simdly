@@ -52,4 +52,5 @@ An ignored test checks every `f32` against 1 ULP
 The same as `sin`, minus its sign-of-zero select, with the same speed-ups
 by argument range ([`sin`, Sec. 7](./sin.md#7-cost)): on AVX2, `cos` is
 about 3× faster than `std` for `f32` and 2.7× for `f64` (see
-[Benchmarks](../benchmarks/README.md)).
+[Benchmarks](../benchmarks/README.md)). To get both, `sin_cos_into` is faster
+([`sin`, Sec. 8](./sin.md#8-both-at-once-sin_cos_into)).

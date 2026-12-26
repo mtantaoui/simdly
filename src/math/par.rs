@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use rayon::prelude::*;
 
+use super::trig::SinCos;
 use super::{
     AbsOp, AcosOp, AcoshOp, AsinOp, AsinhOp, Atan2Op, AtanOp, AtanhOp, BinaryOp, CbrtOp, CeilOp,
     ClampOp, CosOp, CoshOp, ErfOp, ExpOp, FloorOp, FmodOp, FmodScalarOp, GeluOp, Hypot3Op,
@@ -18,6 +19,7 @@ use super::{
     SinhOp, SoftplusOp, SqrtOp, TanOp, TanhOp, TruncOp, UnaryOp, binary_to_vec, nary_to_vec,
     scalars_to_vec, unary_to_vec,
 };
+use crate::reduce::ReduceElement;
 use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_SIMD_THRESHOLD};
 
 /// The math functions of [`SliceMath`](crate::SliceMath) on several threads,
@@ -279,6 +281,13 @@ pub trait ParSliceMath<T>: crate::ops::sealed::Sealed {
     /// [`SliceMath::sin_in_place`](crate::SliceMath::sin_in_place) on several threads.
     fn par_sin_in_place(&mut self);
 
+    /// [`SliceMath::sin_cos_into`](crate::SliceMath::sin_cos_into) on several threads.
+    ///
+    /// # Panics
+    ///
+    /// If `self`, `sin` and `cos` do not all have the same length.
+    fn par_sin_cos_into(&self, sin: &mut [T], cos: &mut [T]);
+
     /// [`SliceMath::tan`](crate::SliceMath::tan) on several threads.
     fn par_tan(&self) -> Vec<T>;
     /// [`SliceMath::tan_in_place`](crate::SliceMath::tan_in_place) on several threads.
@@ -447,6 +456,11 @@ macro_rules! impl_par_slice_math {
                 }
 
                 #[inline]
+                fn par_sin_cos_into(&self, sin: &mut [$T], cos: &mut [$T]) {
+                    par_sin_cos(self, sin, cos);
+                }
+
+                #[inline]
                 fn par_hypot(&self, y: &[$T]) -> Vec<$T> {
                     par_binary_to_vec::<HypotOp, _>(self, y)
                 }
@@ -590,6 +604,16 @@ fn par_nary_in_place<F: NaryOp<N>, T: MathElement + Send + Sync, const N: usize,
             let start = i * PARALLEL_CHUNK_SIZE;
             T::nary_in_place::<F, N, M>(x, rest.map(|r| &r[start..start + x.len()]));
         });
+}
+
+fn par_sin_cos<T: ReduceElement>(x: &[T], sin: &mut [T], cos: &mut [T]) {
+    if x.len() <= PARALLEL_SIMD_THRESHOLD || x.len() != sin.len() || x.len() != cos.len() {
+        return T::run(SinCos::new(x, sin, cos));
+    }
+    x.par_chunks(PARALLEL_CHUNK_SIZE)
+        .zip(sin.par_chunks_mut(PARALLEL_CHUNK_SIZE))
+        .zip(cos.par_chunks_mut(PARALLEL_CHUNK_SIZE))
+        .for_each(|((x, sin), cos)| T::run(SinCos::new(x, sin, cos)));
 }
 
 #[cfg(test)]
@@ -943,6 +967,10 @@ mod tests {
             assert_same(&x.par_powi(n), &x.powi(n), &what("powi"));
         }
         assert_same(&x.par_hypot(&y), &x.hypot(&y), &what("hypot"));
+        let (mut s, mut c) = (y.clone(), y.clone());
+        x.par_sin_cos_into(&mut s, &mut c);
+        assert_same(&s, &x.sin(), &what("sin_cos, sin"));
+        assert_same(&c, &x.cos(), &what("sin_cos, cos"));
         assert_same(&x.par_hypot3(&y, &z), &x.hypot3(&y, &z), &what("hypot3"));
         assert_same(
             &x.par_hypot4(&y, &z, &w),

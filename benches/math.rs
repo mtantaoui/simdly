@@ -116,6 +116,7 @@ fn above_one<T: Float>(len: usize) -> Vec<T> {
 type Input<T> = fn(usize) -> Vec<T>;
 type Unary<T> = fn(&[T]) -> Vec<T>;
 type Binary<T> = fn(&[T], &[T]) -> Vec<T>;
+type SinCosInto<T> = fn(&[T], &mut [T], &mut [T]);
 
 /// The slice traits `hypot3` and `hypot4` need: `SliceMath`, and
 /// `ParSliceMath` with `rayon`.
@@ -1280,6 +1281,84 @@ fn sin(c: &mut Criterion) {
     group.finish();
 }
 
+/// `sin_cos_into` vs a scalar loop with `f`, vs `separate`: `sin` and `cos` in
+/// two passes, into the same slices.
+fn sin_cos_of<T: Float + Default>(
+    group: &mut Group,
+    simdly: SinCosInto<T>,
+    separate: fn(&mut [T], &mut [T]),
+    par: Option<SinCosInto<T>>,
+    f: fn(T) -> (T, T),
+) {
+    for &len in LENS {
+        let x = signed::<T>(len);
+        let (mut sin, mut cos) = (vec![T::default(); len], vec![T::default(); len]);
+        group.throughput(Throughput::Elements(len as u64));
+        group.bench_function(id::<T>("simdly", len), |bench| {
+            bench.iter(|| simdly(black_box(&x), black_box(&mut sin), black_box(&mut cos)))
+        });
+        group.bench_function(id::<T>("separate", len), |bench| {
+            bench.iter(|| {
+                sin.copy_from_slice(black_box(&x));
+                cos.copy_from_slice(black_box(&x));
+                separate(black_box(&mut sin), black_box(&mut cos))
+            })
+        });
+        group.bench_function(id::<T>("scalar", len), |bench| {
+            bench.iter(|| {
+                let out = black_box(&mut sin).iter_mut().zip(black_box(&mut cos));
+                for (&x, (sin, cos)) in black_box(&x).iter().zip(out) {
+                    (*sin, *cos) = f(x);
+                }
+            })
+        });
+        #[cfg(feature = "rayon")]
+        if let Some(par) = par {
+            group.bench_function(id::<T>("par", len), |bench| {
+                bench.iter(|| par(black_box(&x), black_box(&mut sin), black_box(&mut cos)))
+            });
+            group.bench_function(id::<T>("rayon", len), |bench| {
+                bench.iter(|| {
+                    let out = black_box(&mut sin)
+                        .par_iter_mut()
+                        .zip(black_box(&mut cos).par_iter_mut());
+                    black_box(&x)
+                        .par_iter()
+                        .zip(out)
+                        .for_each(|(&x, (sin, cos))| (*sin, *cos) = f(x))
+                })
+            });
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+}
+
+fn sin_cos(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sin_cos_into");
+    sin_cos_of::<f32>(
+        &mut group,
+        |x, sin, cos| x.sin_cos_into(sin, cos),
+        |sin, cos| {
+            sin.sin_in_place();
+            cos.cos_in_place();
+        },
+        par!(|x, sin, cos| x.par_sin_cos_into(sin, cos)),
+        f32::sin_cos,
+    );
+    sin_cos_of::<f64>(
+        &mut group,
+        |x, sin, cos| x.sin_cos_into(sin, cos),
+        |sin, cos| {
+            sin.sin_in_place();
+            cos.cos_in_place();
+        },
+        par!(|x, sin, cos| x.par_sin_cos_into(sin, cos)),
+        f64::sin_cos,
+    );
+    group.finish();
+}
+
 fn sqrt(c: &mut Criterion) {
     let mut group = c.benchmark_group("sqrt");
     out_of_place::<f32>(
@@ -1327,6 +1406,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = abs, acos, acosh, asin, asinh, atan, atan2, atanh, cbrt, ceil, clamp, cos, cosh, erf, exp, gelu, floor, fmod, neg, recip, round, round_ties_even, sign, trunc, hypot, hypot3, hypot4, ln, remainder, log1p, log_sigmoid, powf, powf_scalar, powi, sigmoid, sin, sinh, softplus, sqrt, tan, tanh
+    targets = abs, acos, acosh, asin, asinh, atan, atan2, atanh, cbrt, ceil, clamp, cos, cosh, erf, exp, gelu, floor, fmod, neg, recip, round, round_ties_even, sign, trunc, hypot, hypot3, hypot4, ln, remainder, log1p, log_sigmoid, powf, powf_scalar, powi, sigmoid, sin, sin_cos, sinh, softplus, sqrt, tan, tanh
 }
 criterion_main!(benches);

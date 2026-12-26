@@ -411,6 +411,76 @@ fn scalar(c: &mut Criterion) {
     group.finish();
 }
 
+/// In-place updates from several operands: `y`, `x`, `z` and a mask that is
+/// `true` for half of the elements. The values stay in `[-3, 3]`, or grow too
+/// slowly to matter.
+macro_rules! updates {
+    ($c:ident, $T:ident;
+     $($name:literal: |$y:ident, $x:ident, $z:ident, $m:ident| $simdly:expr, $par:expr, $scalar:expr;)*) => {
+        $(
+            let mut group = $c.benchmark_group($name);
+            for &len in LENS {
+                let value = |i: usize, k: f64| ((i as f64 * k).sin() * 3.0) as $T;
+                let mut y: Vec<$T> = (0..len).map(|i| value(i, 0.37)).collect();
+                let x: Vec<$T> = (0..len).map(|i| value(i, 0.73)).collect();
+                let z: Vec<$T> = x.iter().map(|x| x + 1.0).collect();
+                let mask: Vec<bool> = y.iter().map(|y| *y < 0.0).collect();
+                group.throughput(Throughput::Elements(len as u64));
+                let id = |name| BenchmarkId::new(format!("{name}/{}", stringify!($T)), len);
+                group.bench_function(id("simdly"), |bench| {
+                    bench.iter(|| {
+                        let ($y, $x, $z, $m) = (black_box(&mut y[..]), black_box(&x[..]), black_box(&z[..]), black_box(&mask[..]));
+                        let _ = ($z, $m);
+                        $simdly
+                    })
+                });
+                group.bench_function(id("scalar"), |bench| {
+                    bench.iter(|| {
+                        let ($y, $x, $z, $m) = (black_box(&mut y[..]), black_box(&x[..]), black_box(&z[..]), black_box(&mask[..]));
+                        for (((y, &x), &z), &m) in $y.iter_mut().zip($x).zip($z).zip($m) {
+                            *y = $scalar(*y, x, z, m);
+                        }
+                    })
+                });
+                #[cfg(feature = "rayon")]
+                group.bench_function(id("par"), |bench| {
+                    bench.iter(|| {
+                        let ($y, $x, $z, $m) = (black_box(&mut y[..]), black_box(&x[..]), black_box(&z[..]), black_box(&mask[..]));
+                        let _ = ($z, $m);
+                        $par
+                    })
+                });
+            }
+            group.finish();
+        )*
+    };
+}
+
+fn update(c: &mut Criterion) {
+    macro_rules! all {
+        ($T:ident) => {
+            updates! { c, $T;
+                "axpy": |y, x, z, m| y.axpy(1e-6, x), y.par_axpy(1e-6, x),
+                    |y, x, _, _| y + 1e-6 * x;
+                "axpby": |y, x, z, m| y.axpby(0.5, x, 0.5), y.par_axpby(0.5, x, 0.5),
+                    |y, x, _, _| 0.5 * x + 0.5 * y;
+                "min_assign": |y, x, z, m| y.min_assign(x), y.par_min_assign(x),
+                    |y: $T, x, _, _| y.min(x);
+                "clamp_bounds_assign": |y, x, z, m| y.clamp_bounds_assign(x, z),
+                    y.par_clamp_bounds_assign(x, z),
+                    |y, x, z, _| {
+                        let y = if y < x { x } else { y };
+                        if y > z { z } else { y }
+                    };
+                "select_assign": |y, x, z, m| y.select_assign(m, x), y.par_select_assign(m, x),
+                    |y, x, _, m| if m { x } else { y };
+            }
+        };
+    }
+    all!(f32);
+    all!(f64);
+}
+
 /// Shorter than criterion's defaults, which would take ~20 minutes here.
 fn config() -> Criterion {
     Criterion::default()
@@ -422,6 +492,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = add, sub, mul, div, scalar
+    targets = add, sub, mul, div, scalar, update
 }
 criterion_main!(benches);

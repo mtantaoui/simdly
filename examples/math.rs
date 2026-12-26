@@ -41,6 +41,10 @@ fn main() {
     println!("asinh x = {:?}", x.asinh());
     println!("acosh x = {:?}", x.acosh());
     println!("sin x  = {:?}", x.sin());
+    // Both at once, faster than `sin` then `cos`, without allocating.
+    let (mut sin, mut cos) = (x.clone(), x.clone());
+    x.sin_cos_into(&mut sin, &mut cos);
+    println!("sin x  = {sin:?}, cos x = {cos:?}");
     println!("cos x  = {:?}", x.cos());
     println!("tan x  = {:?}", x.tan());
     println!("acos x = {:?}", x.acos());

@@ -9,12 +9,7 @@
 //!
 //! The operations are types, not closures: see the slice drivers.
 
-#![allow(
-    dead_code,
-    reason = "`MinLanes` and `MaxLanes` are for the element-wise `min_assign` and `max_assign`"
-)]
-
-use crate::math::Float;
+use crate::math::{Float, Math};
 
 /// A lane-wise operation that combines two partial results.
 pub(crate) trait LaneOp {
@@ -40,12 +35,16 @@ pub(crate) struct MinLanes;
 impl LaneOp for MinLanes {
     #[inline(always)]
     fn apply<V: Float>(a: V, b: V) -> V {
-        // Equal values only differ if they are zeros of opposite signs.
-        let equal = V::select(a.is_sign_negative(), a, b);
-        let unordered = V::select(b.ne(b), a, b);
-        let not_less = V::select(a.eq(b), equal, unordered);
-        V::select(a.lt(b), a, not_less)
+        // Without NaNs, the two operands of `|` are the same number, or two
+        // zeros: `-0.0` if either is.
+        ignore_nan(a, b, a.lesser(b).bitor(b.lesser(a)))
     }
+}
+
+/// `c`, or the other one if `a` or `b` is NaN.
+#[inline(always)]
+fn ignore_nan<V: Float>(a: V, b: V, c: V) -> V {
+    V::select(a.ne(a), b, V::select(b.ne(b), a, c))
 }
 
 /// The larger of `a` and `b`, with the rules of [`MinLanes`].
@@ -54,10 +53,7 @@ pub(crate) struct MaxLanes;
 impl LaneOp for MaxLanes {
     #[inline(always)]
     fn apply<V: Float>(a: V, b: V) -> V {
-        let equal = V::select(a.is_sign_negative(), b, a);
-        let unordered = V::select(b.ne(b), a, b);
-        let not_greater = V::select(a.eq(b), equal, unordered);
-        V::select(a.gt(b), a, not_greater)
+        ignore_nan(a, b, a.greater(b).bitand(b.greater(a)))
     }
 }
 
@@ -95,7 +91,7 @@ impl LaneOp for GreaterOrNanLanes {
 }
 
 /// A lane type whose lanes can be combined into one value.
-pub(crate) trait Reduce: Float {
+pub(crate) trait Reduce: Math {
     /// All lanes combined with `Op`, in the tree of the module docs.
     fn reduce<Op: LaneOp>(self) -> Self::Elem;
 }

@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SliceExt`, on every backend and without allocation unless noted:
+  - multiply-add: `axpy`, `axpby`, `mul_add` (returns a `Vec`, with `alloc`),
+    `mul_add_assign` and `mul_add_scalar_assign`, fused where the CPU can, with
+    a documented error bound;
+  - `min_assign` and `max_assign`, which ignore NaNs and order `-0 < +0`;
+  - `clamp_bounds_assign`, with bounds for each element;
+  - `select_assign`, which replaces the elements a mask selects;
+  - the comparisons into a slice: `less_into`, `less_scalar_into`, ….
+- `ParSliceExt`: their `par_` versions, with the same results bit for bit.
+- `SliceMath::sin_cos_into`: `sin` and `cos` in one pass, into two slices, with
+  the same bits as the two functions and 1.5–1.7× faster (AVX2); and
+  `ParSliceMath::par_sin_cos_into`.
+
+## [0.1.4] - 2026-12-26
+
+### Added
+
 - `SliceReduce`: reductions of `f32` and `f64` slices, without allocation, on
   every backend.
   - `sum`, `asum`, `dot` and `nrm2`, with documented error bounds. `sum` and
@@ -241,7 +258,8 @@ First release.
 - `SliceMath::sqrt` and `sqrt_in_place`, correctly rounded on every backend;
   without `std`, the scalar fallback computes it exactly with integers.
 
-[Unreleased]: https://github.com/mtantaoui/simdly/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/mtantaoui/simdly/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/mtantaoui/simdly/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/mtantaoui/simdly/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/mtantaoui/simdly/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/mtantaoui/simdly/compare/v0.1.0...v0.1.1

@@ -33,12 +33,14 @@
 //! | Category                     | Functions                                                                 |
 //! |------------------------------|---------------------------------------------------------------------------|
 //! | Arithmetic                   | `add` `sub` `mul` `div`, and with one value: `add_scalar` …               |
-//! | Comparisons                  | `less` `less_equal` `greater` `greater_equal` `equal` `not_equal`, `_scalar` |
+//! | Multiply-add                 | `axpy` `axpby` `mul_add` `mul_add_assign` `mul_add_scalar_assign`         |
+//! | Element-wise minimum, …      | `min_assign` `max_assign` `clamp_bounds_assign` `select_assign`           |
+//! | Comparisons                  | `less` `less_equal` `greater` `greater_equal` `equal` `not_equal`, `_scalar`, `_into` |
 //! | Rounding and sign            | `abs` `ceil` `floor` `trunc` `round` `round_ties_even` `neg` `sign` `clamp` |
 //! | Powers and roots             | `sqrt` `cbrt` `recip` `powf` `powf_scalar` `powi`                         |
 //! | Norms                        | `hypot` `hypot3` `hypot4`                                                 |
 //! | Exponential and logarithms   | `exp` `ln` `log1p`                                                        |
-//! | Trigonometric                | `sin` `cos` `tan` `asin` `acos` `atan` `atan2`                            |
+//! | Trigonometric                | `sin` `cos` `sin_cos_into` `tan` `asin` `acos` `atan` `atan2`             |
 //! | Hyperbolic                   | `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`                              |
 //! | Remainders                   | `fmod` `remainder`, and with one divisor: `fmod_scalar` `remainder_scalar` |
 //! | Special and activation       | `erf` `gelu` `sigmoid` `log_sigmoid` `softplus`                           |

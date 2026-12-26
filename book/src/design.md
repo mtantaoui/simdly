@@ -18,8 +18,8 @@ backend in use.
 
 Picking the backend takes about 1.5 ns, which only shows on very short slices.
 On a Core Ultra 7 155H, `dot` on `f64` overtakes a scalar loop inlined in the
-caller between 16 and 32 elements, and `sum` between 32 and 64
-(`benches/dispatch.rs`).
+caller between 16 and 32 elements, `sum` between 32 and 64, and `axpy` at
+about 16 (`benches/dispatch.rs`).
 
 ## Registers and slices
 

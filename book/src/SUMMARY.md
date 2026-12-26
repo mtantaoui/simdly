@@ -29,6 +29,7 @@
 - [Four-dimensional hypotenuse `hypot4`](./functions/hypot4.md)
 - [Natural logarithm `ln`](./functions/ln.md)
 - [Logarithm of one plus `log1p`](./functions/log1p.md)
+- [Multiply-add, bounds and masks](./functions/updates.md)
 - [Matrix product `matmul`](./functions/matmul.md)
 - [Reductions: sums, norms and extremes](./functions/reductions.md)
 - [Logistic function `sigmoid`](./functions/sigmoid.md)
