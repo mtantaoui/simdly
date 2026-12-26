@@ -9,7 +9,7 @@
 //!
 //! The operations are types, not closures: see the slice drivers.
 
-use crate::math::Float;
+use crate::math::{Float, Math};
 
 /// A lane-wise operation that combines two partial results.
 pub(crate) trait LaneOp {
@@ -91,7 +91,7 @@ impl LaneOp for GreaterOrNanLanes {
 }
 
 /// A lane type whose lanes can be combined into one value.
-pub(crate) trait Reduce: Float {
+pub(crate) trait Reduce: Math {
     /// All lanes combined with `Op`, in the tree of the module docs.
     fn reduce<Op: LaneOp>(self) -> Self::Elem;
 }

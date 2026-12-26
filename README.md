@@ -8,7 +8,7 @@ SIMD implementations of mathematical functions, reductions and matrix
 multiplication for Rust, with a documented worst-case error bound for every function.
 
 simdly provides element-wise arithmetic, multiply-add (`axpy`, …), comparisons (like
-NumPy's), selection by a mask, `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
+NumPy's), selection by a mask, `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `sin_cos_into`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
 products of row-major matrices, on every backend; see
 [Supported operations](#supported-operations).
 
@@ -80,6 +80,7 @@ SSE4.1, then scalar).
 | `hypot3`                                       | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `hypot4`                                       | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `sin`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
+| `sin_cos_into`                                 | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `cos`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `tan`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `sqrt`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |

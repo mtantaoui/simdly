@@ -161,3 +161,19 @@ AVX2, by argument range (16 384 inputs):
 | \\([10^{10}, 10^{300}]\\) (`f32`: to `f32::MAX`) | 1.1× | 1.4× |
 
 See [Benchmarks](../benchmarks/README.md) for slice sizes.
+
+## 8. Both at once: `sin_cos_into`
+
+`x.sin_cos_into(&mut sin, &mut cos)` writes both functions of `x`, bit for bit
+what `sin` and `cos` give, so their bounds hold for it too. `sin` alone already
+computes both polynomials: the second result only adds selects by quadrant
+and, for `f32`, the conversion back. For 4 096 elements on AVX2 (Core Ultra 7
+155H, short runs, so approximate):
+
+| Element | over `sin` then `cos` | over a loop with `std`'s `sin_cos` |
+|---------|-----------------------|------------------------------------|
+| `f32`   | 1.5×                  | 3.8×                               |
+| `f64`   | 1.7×                  | 3.3×                               |
+
+A test compares it with the two functions on every backend. Lanes from
+\\(2^{33}\\) up (`f64`) are reduced once for each result, so they gain less.

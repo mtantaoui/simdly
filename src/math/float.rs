@@ -96,17 +96,39 @@ pub(crate) trait WideFn {
     fn call<W: Float<Elem = f64>>(w: W) -> W;
 }
 
+/// A [`WideFn`] with `N` results, applied by [`Widen::via_f64_n`].
+pub(crate) trait WideFnN<const N: usize> {
+    fn call<W: Float<Elem = f64>>(w: W) -> [W; N];
+}
+
+/// A [`WideFn`] as a [`WideFnN`].
+struct One<F>(core::marker::PhantomData<F>);
+
+impl<F: WideFn> WideFnN<1> for One<F> {
+    #[inline(always)]
+    fn call<W: Float<Elem = f64>>(w: W) -> [W; 1] {
+        [F::call(w)]
+    }
+}
+
 /// An `f32` lane type whose kernels can run in `f64`.
 pub(crate) trait Widen: Float<Elem = f32> {
-    /// `F` on the lanes widened to `f64` (two registers for a SIMD type),
-    /// rounded back to `f32`.
-    fn via_f64<F: WideFn>(self) -> Self;
+    /// The results of `F` on the lanes widened to `f64` (two registers for a
+    /// SIMD type), each rounded back to `f32`.
+    fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [Self; N];
+
+    /// [`via_f64_n`](Self::via_f64_n) for a single result.
+    #[inline(always)]
+    fn via_f64<F: WideFn>(self) -> Self {
+        let [y] = self.via_f64_n::<One<F>, 1>();
+        y
+    }
 }
 
 impl Widen for f32 {
     #[inline(always)]
-    fn via_f64<F: WideFn>(self) -> f32 {
-        F::call(f64::from(self)) as f32
+    fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [f32; N] {
+        F::call(f64::from(self)).map(|y| y as f32)
     }
 }
 
@@ -298,7 +320,7 @@ cfg_x86! {
             _mm512_cvtps_pd, _mm512_extractf64x4_pd, _mm512_insertf64x4,
         };
 
-        use super::{Float, WideFn, Widen};
+        use super::{Float, WideFnN, Widen};
         use crate::simd::SimdVector;
         use crate::simd::avx2::{f32x8::F32x8, f64x4::F64x4};
         use crate::simd::avx512::{f32x16::F32x16, f64x8::F64x8};
@@ -550,40 +572,49 @@ cfg_x86! {
 
         impl Widen for F32x8 {
             #[inline(always)]
-            fn via_f64<F: WideFn>(self) -> Self {
+            fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [Self; N] {
+                let mut out = [self; N];
                 let v = self.raw();
                 // SAFETY: an F32x8 exists, so AVX2 + FMA are available: the
                 // F64x4 halves may exist too.
                 unsafe {
                     let lo = F64x4::from_raw(_mm256_cvtps_pd(_mm256_castps256_ps128(v)));
                     let hi = F64x4::from_raw(_mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)));
-                    let (lo, hi) = (F::call(lo).raw(), F::call(hi).raw());
-                    F32x8::from_raw(_mm256_insertf128_ps::<1>(
+                    for ((out, lo), hi) in out.iter_mut().zip(F::call(lo)).zip(F::call(hi)) {
+ let (lo, hi) = (lo.raw(), hi.raw());
+*out = F32x8::from_raw(_mm256_insertf128_ps::<1>(
                         _mm256_castps128_ps256(_mm256_cvtpd_ps(lo)),
                         _mm256_cvtpd_ps(hi),
-                    ))
+                    ));
+}
                 }
+                out
             }
         }
 
         impl Widen for F32x4 {
             #[inline(always)]
-            fn via_f64<F: WideFn>(self) -> Self {
+            fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [Self; N] {
+                let mut out = [self; N];
                 let v = self.raw();
                 // SAFETY: an F32x4 exists, so SSE4.1 is available: the F64x2
                 // halves may exist too.
                 unsafe {
                     let lo = F64x2::from_raw(_mm_cvtps_pd(v));
                     let hi = F64x2::from_raw(_mm_cvtps_pd(_mm_movehl_ps(v, v)));
-                    let (lo, hi) = (F::call(lo).raw(), F::call(hi).raw());
-                    F32x4::from_raw(_mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)))
+                    for ((out, lo), hi) in out.iter_mut().zip(F::call(lo)).zip(F::call(hi)) {
+ let (lo, hi) = (lo.raw(), hi.raw());
+                    *out = F32x4::from_raw(_mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)));
+}
                 }
+                out
             }
         }
 
         impl Widen for F32x16 {
             #[inline(always)]
-            fn via_f64<F: WideFn>(self) -> Self {
+            fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [Self; N] {
+                let mut out = [self; N];
                 let v = self.raw();
                 // SAFETY: an F32x16 exists, so AVX-512F is available: the
                 // F64x8 halves may exist too. Every intrinsic is AVX-512F.
@@ -591,14 +622,17 @@ cfg_x86! {
                     let lo = F64x8::from_raw(_mm512_cvtps_pd(_mm512_castps512_ps256(v)));
                     let high = _mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v));
                     let hi = F64x8::from_raw(_mm512_cvtps_pd(_mm256_castpd_ps(high)));
-                    let (lo, hi) = (F::call(lo).raw(), F::call(hi).raw());
+                    for ((out, lo), hi) in out.iter_mut().zip(F::call(lo)).zip(F::call(hi)) {
+ let (lo, hi) = (lo.raw(), hi.raw());
                     let lo = _mm256_castps_pd(_mm512_cvtpd_ps(lo));
                     let hi = _mm256_castps_pd(_mm512_cvtpd_ps(hi));
-                    F32x16::from_raw(_mm512_castpd_ps(_mm512_insertf64x4::<1>(
+                    *out = F32x16::from_raw(_mm512_castpd_ps(_mm512_insertf64x4::<1>(
                         _mm512_castpd256_pd512(lo),
                         hi,
-                    )))
+                    )));
+}
                 }
+                out
             }
         }
     }
@@ -616,7 +650,7 @@ cfg_neon! {
             vmaxvq_u32, vreinterpretq_u32_u64,
         };
 
-        use super::{Float, WideFn, Widen};
+        use super::{Float, WideFnN, Widen};
         use crate::simd::SimdVector;
         use crate::simd::neon::{f32x4::F32x4, f64x2::F64x2};
 
@@ -628,15 +662,19 @@ cfg_neon! {
 
         impl Widen for F32x4 {
             #[inline(always)]
-            fn via_f64<F: WideFn>(self) -> Self {
+            fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [Self; N] {
+                let mut out = [self; N];
                 let v = self.raw();
                 // SAFETY: NEON is enabled at compile time.
                 unsafe {
                     let lo = F64x2::from_raw(vcvt_f64_f32(vget_low_f32(v)));
                     let hi = F64x2::from_raw(vcvt_high_f64_f32(v));
-                    let (lo, hi) = (F::call(lo).raw(), F::call(hi).raw());
-                    F32x4::from_raw(vcvt_high_f32_f64(vcvt_f32_f64(lo), hi))
+                    for ((out, lo), hi) in out.iter_mut().zip(F::call(lo)).zip(F::call(hi)) {
+ let (lo, hi) = (lo.raw(), hi.raw());
+                    *out = F32x4::from_raw(vcvt_high_f32_f64(vcvt_f32_f64(lo), hi));
+}
                 }
+                out
             }
         }
 
@@ -768,24 +806,28 @@ cfg_wasm! {
             v128_any_true, v128_bitselect, v128_or,
         };
 
-        use super::{Float, WideFn, Widen};
+        use super::{Float, WideFnN, Widen};
         use crate::simd::SimdVector;
         use crate::simd::wasm::{f32x4::F32x4, f64x2::F64x2};
 
         impl Widen for F32x4 {
             #[inline(always)]
-            fn via_f64<F: WideFn>(self) -> Self {
+            fn via_f64_n<F: WideFnN<N>, const N: usize>(self) -> [Self; N] {
+                let mut out = [self; N];
                 let v = self.raw();
                 let lo = f64x2_promote_low_f32x4(v);
                 let hi = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(v, v));
                 // SAFETY: `simd128` is enabled at compile time.
                 unsafe {
                     let (lo, hi) = (F::call(F64x2::from_raw(lo)), F::call(F64x2::from_raw(hi)));
-                    F32x4::from_raw(i32x4_shuffle::<0, 1, 4, 5>(
+                    for ((out, lo), hi) in out.iter_mut().zip(lo).zip(hi) {
+                    *out = F32x4::from_raw(i32x4_shuffle::<0, 1, 4, 5>(
                         f32x4_demote_f64x2_zero(lo.raw()),
                         f32x4_demote_f64x2_zero(hi.raw()),
-                    ))
+                    ));
+}
                 }
+                out
             }
         }
 

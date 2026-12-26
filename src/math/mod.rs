@@ -69,7 +69,9 @@ use round::{Round, RoundTiesEven, Trunc};
 use sigmoid::Sigmoid;
 use softplus::{LogSigmoid, Softplus};
 use sqrt::Sqrt;
-use trig::Trig;
+use trig::{SinCos, Trig};
+
+use crate::reduce::ReduceElement;
 
 /// A lane type with every math function: a float or a SIMD register of
 /// floats.
@@ -2332,6 +2334,26 @@ pub trait SliceMath<T>: crate::ops::sealed::Sealed {
     /// `self[i] = sin self[i]`.
     fn sin_in_place(&mut self);
 
+    /// `sin[i] = sin self[i]` and `cos[i] = cos self[i]`, in radians: the same
+    /// results, bit for bit, as [`sin_in_place`](Self::sin_in_place) and
+    /// [`cos_in_place`](Self::cos_in_place), in one pass that shares their work.
+    /// Error ≤ 1 ULP for every finite input, huge ones included; NaN for `±∞`.
+    ///
+    /// # Panics
+    ///
+    /// If `self`, `sin` and `cos` do not all have the same length.
+    ///
+    /// ```
+    /// use simdly::SliceMath;
+    ///
+    /// let x = [0.0_f64, core::f64::consts::FRAC_PI_2, -0.0];
+    /// let (mut sin, mut cos) = ([0.0; 3], [0.0; 3]);
+    /// x.sin_cos_into(&mut sin, &mut cos);
+    /// assert_eq!(sin, [0.0, 1.0, -0.0]);
+    /// assert_eq!(cos, [1.0, 6.123_233_995_736_766e-17, 1.0]);
+    /// ```
+    fn sin_cos_into(&self, sin: &mut [T], cos: &mut [T]);
+
     /// `tan self[i]`, in radians. Error ≤ 1 ULP for every finite input, huge
     /// ones included; NaN for `±∞`.
     ///
@@ -2839,6 +2861,11 @@ macro_rules! impl_slice_math {
                 #[inline]
                 fn sin_in_place(&mut self) {
                     <$T as MathElement>::unary_in_place::<SinOp>(self);
+                }
+
+                #[inline]
+                fn sin_cos_into(&self, sin: &mut [$T], cos: &mut [$T]) {
+                    <$T as ReduceElement>::run(SinCos::new(self, sin, cos));
                 }
 
                 #[cfg(feature = "alloc")]

@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `select_assign`, which replaces the elements a mask selects;
   - the comparisons into a slice: `less_into`, `less_scalar_into`, ….
 - `ParSliceExt`: their `par_` versions, with the same results bit for bit.
+- `SliceMath::sin_cos_into`: `sin` and `cos` in one pass, into two slices, with
+  the same bits as the two functions and 1.5–1.7× faster (AVX2); and
+  `ParSliceMath::par_sin_cos_into`.
 
 ## [0.1.4] - 2026-12-26
 

@@ -40,7 +40,7 @@
 //! | Powers and roots             | `sqrt` `cbrt` `recip` `powf` `powf_scalar` `powi`                         |
 //! | Norms                        | `hypot` `hypot3` `hypot4`                                                 |
 //! | Exponential and logarithms   | `exp` `ln` `log1p`                                                        |
-//! | Trigonometric                | `sin` `cos` `tan` `asin` `acos` `atan` `atan2`                            |
+//! | Trigonometric                | `sin` `cos` `sin_cos_into` `tan` `asin` `acos` `atan` `atan2`             |
 //! | Hyperbolic                   | `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`                              |
 //! | Remainders                   | `fmod` `remainder`, and with one divisor: `fmod_scalar` `remainder_scalar` |
 //! | Special and activation       | `erf` `gelu` `sigmoid` `log_sigmoid` `softplus`                           |
