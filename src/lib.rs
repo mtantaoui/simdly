@@ -33,7 +33,9 @@
 //! | Category                     | Functions                                                                 |
 //! |------------------------------|---------------------------------------------------------------------------|
 //! | Arithmetic                   | `add` `sub` `mul` `div`, and with one value: `add_scalar` …               |
-//! | Comparisons                  | `less` `less_equal` `greater` `greater_equal` `equal` `not_equal`, `_scalar` |
+//! | Multiply-add                 | `axpy` `axpby` `mul_add` `mul_add_assign` `mul_add_scalar_assign`         |
+//! | Element-wise minimum, …      | `min_assign` `max_assign` `clamp_bounds_assign` `select_assign`           |
+//! | Comparisons                  | `less` `less_equal` `greater` `greater_equal` `equal` `not_equal`, `_scalar`, `_into` |
 //! | Rounding and sign            | `abs` `ceil` `floor` `trunc` `round` `round_ties_even` `neg` `sign` `clamp` |
 //! | Powers and roots             | `sqrt` `cbrt` `recip` `powf` `powf_scalar` `powi`                         |
 //! | Norms                        | `hypot` `hypot3` `hypot4`                                                 |

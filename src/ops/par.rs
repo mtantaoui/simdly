@@ -3,14 +3,18 @@
 //! [`PARALLEL_EXT_THRESHOLD`] elements on.
 
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use rayon::prelude::*;
 
 use super::arith::BinaryOp;
 use super::{
-    AddOp, ArithElement, CmpElement, CmpOp, DivOp, EqOp, GeOp, GtOp, LeOp, LtOp, MulOp, NeOp,
-    SubOp, binary_scalar_to_vec, binary_to_vec, check_lengths, cmp_scalar_to_vec, cmp_to_vec,
+    AddOp, ArithElement, AxpbyOp, AxpyOp, ClampBoundsOp, CmpElement, CmpOp, DivOp, EqOp, GeOp,
+    GtOp, LeOp, LtOp, Map, MapOp, MaxOp, MinOp, MulAddOp, MulAddScalarOp, MulOp, NeOp, Select,
+    SubOp, as_uninit, binary_scalar_to_vec, binary_to_vec, check_lengths, debug_check_bounds,
+    map_to_vec,
 };
+use crate::reduce::ReduceElement;
 use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_EXT_THRESHOLD};
 
 /// The arithmetic and comparisons of [`SliceExt`](crate::SliceExt) on
@@ -38,7 +42,7 @@ use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_EXT_THRESHOLD};
 ///
 /// # Panics
 ///
-/// Every method taking a slice `rhs` panics if it and `self` have different
+/// Every method taking slices panics if one of them and `self` have different
 /// lengths.
 pub trait ParSliceExt<T>: super::sealed::Sealed {
     /// [`SliceExt::add`](crate::SliceExt::add) on several threads.
@@ -102,6 +106,51 @@ pub trait ParSliceExt<T>: super::sealed::Sealed {
     fn par_equal_scalar(&self, rhs: T) -> Vec<bool>;
     /// [`SliceExt::not_equal_scalar`](crate::SliceExt::not_equal_scalar) on several threads.
     fn par_not_equal_scalar(&self, rhs: T) -> Vec<bool>;
+
+    /// [`SliceExt::axpy`](crate::SliceExt::axpy) on several threads.
+    fn par_axpy(&mut self, a: T, x: &[T]);
+    /// [`SliceExt::axpby`](crate::SliceExt::axpby) on several threads.
+    fn par_axpby(&mut self, a: T, x: &[T], b: T);
+    /// [`SliceExt::mul_add`](crate::SliceExt::mul_add) on several threads.
+    fn par_mul_add(&self, b: &[T], c: &[T]) -> Vec<T>;
+    /// [`SliceExt::mul_add_assign`](crate::SliceExt::mul_add_assign) on several threads.
+    fn par_mul_add_assign(&mut self, b: &[T], c: &[T]);
+    /// [`SliceExt::mul_add_scalar_assign`](crate::SliceExt::mul_add_scalar_assign) on several threads.
+    fn par_mul_add_scalar_assign(&mut self, a: T, b: T);
+    /// [`SliceExt::min_assign`](crate::SliceExt::min_assign) on several threads.
+    fn par_min_assign(&mut self, rhs: &[T]);
+    /// [`SliceExt::max_assign`](crate::SliceExt::max_assign) on several threads.
+    fn par_max_assign(&mut self, rhs: &[T]);
+    /// [`SliceExt::clamp_bounds_assign`](crate::SliceExt::clamp_bounds_assign) on several threads.
+    fn par_clamp_bounds_assign(&mut self, lo: &[T], hi: &[T]);
+    /// [`SliceExt::select_assign`](crate::SliceExt::select_assign) on several threads.
+    fn par_select_assign(&mut self, mask: &[bool], other: &[T]);
+
+    /// [`SliceExt::less_into`](crate::SliceExt::less_into) on several threads.
+    fn par_less_into(&self, rhs: &[T], out: &mut [bool]);
+    /// [`SliceExt::less_equal_into`](crate::SliceExt::less_equal_into) on several threads.
+    fn par_less_equal_into(&self, rhs: &[T], out: &mut [bool]);
+    /// [`SliceExt::greater_into`](crate::SliceExt::greater_into) on several threads.
+    fn par_greater_into(&self, rhs: &[T], out: &mut [bool]);
+    /// [`SliceExt::greater_equal_into`](crate::SliceExt::greater_equal_into) on several threads.
+    fn par_greater_equal_into(&self, rhs: &[T], out: &mut [bool]);
+    /// [`SliceExt::equal_into`](crate::SliceExt::equal_into) on several threads.
+    fn par_equal_into(&self, rhs: &[T], out: &mut [bool]);
+    /// [`SliceExt::not_equal_into`](crate::SliceExt::not_equal_into) on several threads.
+    fn par_not_equal_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// [`SliceExt::less_scalar_into`](crate::SliceExt::less_scalar_into) on several threads.
+    fn par_less_scalar_into(&self, rhs: T, out: &mut [bool]);
+    /// [`SliceExt::less_equal_scalar_into`](crate::SliceExt::less_equal_scalar_into) on several threads.
+    fn par_less_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
+    /// [`SliceExt::greater_scalar_into`](crate::SliceExt::greater_scalar_into) on several threads.
+    fn par_greater_scalar_into(&self, rhs: T, out: &mut [bool]);
+    /// [`SliceExt::greater_equal_scalar_into`](crate::SliceExt::greater_equal_scalar_into) on several threads.
+    fn par_greater_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
+    /// [`SliceExt::equal_scalar_into`](crate::SliceExt::equal_scalar_into) on several threads.
+    fn par_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
+    /// [`SliceExt::not_equal_scalar_into`](crate::SliceExt::not_equal_scalar_into) on several threads.
+    fn par_not_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
 }
 
 macro_rules! impl_par_slice_ext {
@@ -122,6 +171,54 @@ macro_rules! impl_par_slice_ext {
                         par_greater_scalar GtOp, par_greater_equal_scalar GeOp,
                         par_equal_scalar EqOp, par_not_equal_scalar NeOp;
                 );
+
+                #[inline]
+                fn par_axpy(&mut self, a: $T, x: &[$T]) {
+                    par_map_in_place::<AxpyOp, _, 2, 1, 1>(self, [x], [a]);
+                }
+
+                #[inline]
+                fn par_axpby(&mut self, a: $T, x: &[$T], b: $T) {
+                    par_map_in_place::<AxpbyOp, _, 2, 1, 2>(self, [x], [a, b]);
+                }
+
+                #[inline]
+                fn par_mul_add(&self, b: &[$T], c: &[$T]) -> Vec<$T> {
+                    par_map_to_vec::<MulAddOp, _, 3>([self, b, c])
+                }
+
+                #[inline]
+                fn par_mul_add_assign(&mut self, b: &[$T], c: &[$T]) {
+                    par_map_in_place::<MulAddOp, _, 3, 2, 0>(self, [b, c], []);
+                }
+
+                #[inline]
+                fn par_mul_add_scalar_assign(&mut self, a: $T, b: $T) {
+                    par_map_in_place::<MulAddScalarOp, _, 1, 0, 2>(self, [], [a, b]);
+                }
+
+                #[inline]
+                fn par_min_assign(&mut self, rhs: &[$T]) {
+                    par_map_in_place::<MinOp, _, 2, 1, 0>(self, [rhs], []);
+                }
+
+                #[inline]
+                fn par_max_assign(&mut self, rhs: &[$T]) {
+                    par_map_in_place::<MaxOp, _, 2, 1, 0>(self, [rhs], []);
+                }
+
+                #[inline]
+                fn par_clamp_bounds_assign(&mut self, lo: &[$T], hi: &[$T]) {
+                    debug_check_bounds(lo, hi);
+                    par_map_in_place::<ClampBoundsOp, _, 3, 2, 0>(self, [lo, hi], []);
+                }
+
+                #[inline]
+                fn par_select_assign(&mut self, mask: &[bool], other: &[$T]) {
+                    par_select_in_place(self, mask, other);
+                }
+
+                par_cmp_into!($T; par_less_into par_less_scalar_into LtOp, par_less_equal_into par_less_equal_scalar_into LeOp, par_greater_into par_greater_scalar_into GtOp, par_greater_equal_into par_greater_equal_scalar_into GeOp, par_equal_into par_equal_scalar_into EqOp, par_not_equal_into par_not_equal_scalar_into NeOp);
             }
         )*
     };
@@ -170,6 +267,23 @@ macro_rules! par_methods {
             #[inline]
             fn $k(&self, rhs: $T) -> Vec<bool> {
                 par_cmp_scalar_to_vec::<$KOp, _>(self, rhs)
+            }
+        )*
+    };
+}
+
+/// The `_into` comparisons.
+macro_rules! par_cmp_into {
+    ($T:ty; $($slice:ident $scalar:ident $Op:ident),*) => {
+        $(
+            #[inline]
+            fn $slice(&self, rhs: &[$T], out: &mut [bool]) {
+                par_cmp::<$Op, _>(self, rhs, as_uninit(out));
+            }
+
+            #[inline]
+            fn $scalar(&self, rhs: $T, out: &mut [bool]) {
+                par_cmp_scalar::<$Op, _>(self, rhs, as_uninit(out));
             }
         )*
     };
@@ -230,34 +344,101 @@ fn par_binary_scalar_in_place<Op: BinaryOp, T: ArithElement + Send + Sync>(a: &m
 }
 
 fn par_cmp_to_vec<Op: CmpOp, T: CmpElement + Send + Sync>(a: &[T], b: &[T]) -> Vec<bool> {
-    if a.len() <= PARALLEL_EXT_THRESHOLD || a.len() != b.len() {
-        return cmp_to_vec::<Op, T>(a, b);
-    }
+    check_lengths(a.len(), b.len());
     let mut out = Vec::with_capacity(a.len());
-    out.spare_capacity_mut()[..a.len()]
-        .par_chunks_mut(PARALLEL_CHUNK_SIZE)
-        .zip(a.par_chunks(PARALLEL_CHUNK_SIZE))
-        .zip(b.par_chunks(PARALLEL_CHUNK_SIZE))
-        .for_each(|((out, a), b)| T::cmp_uninit::<Op>(a, b, out));
-    // SAFETY: the chunks cover the first `a.len()` elements, and
-    // `cmp_uninit` initialised each of them.
+    par_cmp::<Op, T>(a, b, &mut out.spare_capacity_mut()[..a.len()]);
+    // SAFETY: `par_cmp` initialised the first `a.len()` elements.
     unsafe { out.set_len(a.len()) };
     out
 }
 
 fn par_cmp_scalar_to_vec<Op: CmpOp, T: CmpElement + Send + Sync>(a: &[T], b: T) -> Vec<bool> {
-    if a.len() <= PARALLEL_EXT_THRESHOLD {
-        return cmp_scalar_to_vec::<Op, T>(a, b);
-    }
     let mut out = Vec::with_capacity(a.len());
-    out.spare_capacity_mut()[..a.len()]
-        .par_chunks_mut(PARALLEL_CHUNK_SIZE)
-        .zip(a.par_chunks(PARALLEL_CHUNK_SIZE))
-        .for_each(|(out, a)| T::cmp_scalar_uninit::<Op>(a, b, out));
-    // SAFETY: the chunks cover the first `a.len()` elements, and
-    // `cmp_scalar_uninit` initialised each of them.
+    par_cmp_scalar::<Op, T>(a, b, &mut out.spare_capacity_mut()[..a.len()]);
+    // SAFETY: `par_cmp_scalar` initialised the first `a.len()` elements.
     unsafe { out.set_len(a.len()) };
     out
+}
+
+/// `out[i] = Op(a[i], b[i])`; on return all of `out` is initialised.
+fn par_cmp<Op: CmpOp, T: CmpElement + Send + Sync>(
+    a: &[T],
+    b: &[T],
+    out: &mut [MaybeUninit<bool>],
+) {
+    if a.len() <= PARALLEL_EXT_THRESHOLD || a.len() != b.len() || a.len() != out.len() {
+        return T::cmp_uninit::<Op>(a, b, out);
+    }
+    out.par_chunks_mut(PARALLEL_CHUNK_SIZE)
+        .zip(a.par_chunks(PARALLEL_CHUNK_SIZE))
+        .zip(b.par_chunks(PARALLEL_CHUNK_SIZE))
+        .for_each(|((out, a), b)| T::cmp_uninit::<Op>(a, b, out));
+}
+
+/// `out[i] = Op(a[i], b)`; on return all of `out` is initialised.
+fn par_cmp_scalar<Op: CmpOp, T: CmpElement + Send + Sync>(
+    a: &[T],
+    b: T,
+    out: &mut [MaybeUninit<bool>],
+) {
+    if a.len() <= PARALLEL_EXT_THRESHOLD || a.len() != out.len() {
+        return T::cmp_scalar_uninit::<Op>(a, b, out);
+    }
+    out.par_chunks_mut(PARALLEL_CHUNK_SIZE)
+        .zip(a.par_chunks(PARALLEL_CHUNK_SIZE))
+        .for_each(|(out, a)| T::cmp_scalar_uninit::<Op>(a, b, out));
+}
+
+/// `x[i] = Op([x[i], rest[0][i], ..], s)`, with `N = M + 1`.
+fn par_map_in_place<Op, T, const N: usize, const M: usize, const K: usize>(
+    x: &mut [T],
+    rest: [&[T]; M],
+    s: [T; K],
+) where
+    Op: MapOp<N, K>,
+    T: ReduceElement,
+{
+    if x.len() <= PARALLEL_EXT_THRESHOLD || rest.iter().any(|r| r.len() != x.len()) {
+        return T::run(Map::<_, Op, N, K>::in_place(x, rest, s));
+    }
+    x.par_chunks_mut(PARALLEL_CHUNK_SIZE)
+        .enumerate()
+        .for_each(|(i, x)| {
+            let start = i * PARALLEL_CHUNK_SIZE;
+            let rest = rest.map(|r| &r[start..start + x.len()]);
+            T::run(Map::<_, Op, N, K>::in_place(x, rest, s));
+        });
+}
+
+fn par_map_to_vec<Op: MapOp<N, 0>, T: ReduceElement, const N: usize>(src: [&[T]; N]) -> Vec<T> {
+    let len = src[0].len();
+    if len <= PARALLEL_EXT_THRESHOLD || src.iter().any(|x| x.len() != len) {
+        return map_to_vec::<Op, T, N>(src);
+    }
+    let mut out = Vec::with_capacity(len);
+    out.spare_capacity_mut()[..len]
+        .par_chunks_mut(PARALLEL_CHUNK_SIZE)
+        .enumerate()
+        .for_each(|(i, out)| {
+            let start = i * PARALLEL_CHUNK_SIZE;
+            let src = src.map(|x| &x[start..start + out.len()]);
+            T::run(Map::<_, Op, N, 0>::uninit(src, [], out));
+        });
+    // SAFETY: the chunks cover the first `len` elements, and the kernel
+    // initialised each of them.
+    unsafe { out.set_len(len) };
+    out
+}
+
+fn par_select_in_place<T: ReduceElement>(x: &mut [T], mask: &[bool], other: &[T]) {
+    let len = x.len();
+    if len <= PARALLEL_EXT_THRESHOLD || mask.len() != len || other.len() != len {
+        return T::run(Select::new(x, mask, other));
+    }
+    x.par_chunks_mut(PARALLEL_CHUNK_SIZE)
+        .zip(mask.par_chunks(PARALLEL_CHUNK_SIZE))
+        .zip(other.par_chunks(PARALLEL_CHUNK_SIZE))
+        .for_each(|((x, mask), other)| T::run(Select::new(x, mask, other)));
 }
 
 #[cfg(test)]
@@ -457,6 +638,145 @@ mod tests {
         for (f, (seq, par)) in scalar {
             assert_eq!(par(&a, k), seq(&a, k), "{}", what(f));
         }
+
+        let (c, k) = (&b[..], T::from_f64(0.75));
+        type Update<T> = fn(&mut [T], &[T], &[T], T);
+        let update: [(&str, Update<T>, Update<T>); 8] = [
+            (
+                "axpy",
+                |y, x, _, k| y.axpy(k, x),
+                |y, x, _, k| y.par_axpy(k, x),
+            ),
+            (
+                "axpby",
+                |y, x, _, k| y.axpby(k, x, k),
+                |y, x, _, k| y.par_axpby(k, x, k),
+            ),
+            (
+                "mul_add_assign",
+                |y, b, c, _| y.mul_add_assign(b, c),
+                |y, b, c, _| y.par_mul_add_assign(b, c),
+            ),
+            (
+                "mul_add_scalar_assign",
+                |y, _, _, k| y.mul_add_scalar_assign(k, k),
+                |y, _, _, k| y.par_mul_add_scalar_assign(k, k),
+            ),
+            (
+                "min_assign",
+                |y, x, _, _| y.min_assign(x),
+                |y, x, _, _| y.par_min_assign(x),
+            ),
+            (
+                "max_assign",
+                |y, x, _, _| y.max_assign(x),
+                |y, x, _, _| y.par_max_assign(x),
+            ),
+            (
+                "clamp_bounds_assign",
+                |y, lo, hi, _| y.clamp_bounds_assign(lo, hi),
+                |y, lo, hi, _| y.par_clamp_bounds_assign(lo, hi),
+            ),
+            (
+                "select_assign",
+                |y, x, z, _| y.select_assign(&x.less(z), x),
+                |y, x, z, _| y.par_select_assign(&x.less(z), x),
+            ),
+        ];
+        // `lo <= hi` everywhere, NaNs aside; also the operands of the others.
+        let (mut lo, mut hi) = (b.clone(), b.clone());
+        lo.mul_add_scalar_assign(T::from_f64(1.0), T::from_f64(-0.5));
+        hi.mul_add_scalar_assign(T::from_f64(1.0), T::from_f64((len % 3) as f64));
+        for (f, seq, par) in update {
+            let (mut x, mut y) = (a.clone(), a.clone());
+            seq(&mut x, &lo, &hi, k);
+            par(&mut y, &lo, &hi, k);
+            assert_same(&y, &x, &what(f));
+        }
+        assert_same(&a.par_mul_add(&lo, c), &a.mul_add(&lo, c), &what("mul_add"));
+
+        type CmpInto<T> = (fn(&[T], &[T], &mut [bool]), fn(&[T], &[T]) -> Vec<bool>);
+        let cmp_into: [(&str, CmpInto<T>); 12] = [
+            (
+                "less_into",
+                (|a, b, o| a.par_less_into(b, o), |a, b| a.less(b)),
+            ),
+            (
+                "less_equal_into",
+                (
+                    |a, b, o| a.par_less_equal_into(b, o),
+                    |a, b| a.less_equal(b),
+                ),
+            ),
+            (
+                "greater_into",
+                (|a, b, o| a.par_greater_into(b, o), |a, b| a.greater(b)),
+            ),
+            (
+                "greater_equal_into",
+                (
+                    |a, b, o| a.par_greater_equal_into(b, o),
+                    |a, b| a.greater_equal(b),
+                ),
+            ),
+            (
+                "equal_into",
+                (|a, b, o| a.par_equal_into(b, o), |a, b| a.equal(b)),
+            ),
+            (
+                "not_equal_into",
+                (|a, b, o| a.par_not_equal_into(b, o), |a, b| a.not_equal(b)),
+            ),
+            (
+                "less_scalar_into",
+                (
+                    |a, b, o| a.par_less_scalar_into(b[0], o),
+                    |a, b| a.less_scalar(b[0]),
+                ),
+            ),
+            (
+                "less_equal_scalar_into",
+                (
+                    |a, b, o| a.par_less_equal_scalar_into(b[0], o),
+                    |a, b| a.less_equal_scalar(b[0]),
+                ),
+            ),
+            (
+                "greater_scalar_into",
+                (
+                    |a, b, o| a.par_greater_scalar_into(b[0], o),
+                    |a, b| a.greater_scalar(b[0]),
+                ),
+            ),
+            (
+                "greater_equal_scalar_into",
+                (
+                    |a, b, o| a.par_greater_equal_scalar_into(b[0], o),
+                    |a, b| a.greater_equal_scalar(b[0]),
+                ),
+            ),
+            (
+                "equal_scalar_into",
+                (
+                    |a, b, o| a.par_equal_scalar_into(b[0], o),
+                    |a, b| a.equal_scalar(b[0]),
+                ),
+            ),
+            (
+                "not_equal_scalar_into",
+                (
+                    |a, b, o| a.par_not_equal_scalar_into(b[0], o),
+                    |a, b| a.not_equal_scalar(b[0]),
+                ),
+            ),
+        ];
+        for (f, (into, to_vec)) in cmp_into {
+            if len > 0 {
+                let mut out = std::vec![true; len];
+                into(&a, &b, &mut out);
+                assert_eq!(out, to_vec(&a, &b), "{}", what(f));
+            }
+        }
     }
 
     /// Bit for bit equal to `SliceExt`, above and below the threshold.
@@ -496,5 +816,28 @@ mod tests {
     fn par_cmp_length_mismatch_panics() {
         let a = std::vec![1.0_f32; LEN];
         let _ = a.par_less(&a[1..]);
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn par_axpy_length_mismatch_panics() {
+        let mut a = std::vec![1.0_f64; LEN];
+        let b = a.clone();
+        a.par_axpy(1.0, &b[1..]);
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn par_select_length_mismatch_panics() {
+        let mut a = std::vec![1.0_f64; LEN];
+        let b = a.clone();
+        a.par_select_assign(&std::vec![true; LEN - 1], &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn par_cmp_into_length_mismatch_panics() {
+        let a = std::vec![1.0_f32; LEN];
+        a.par_less_into(&a, &mut std::vec![false; LEN + 1]);
     }
 }

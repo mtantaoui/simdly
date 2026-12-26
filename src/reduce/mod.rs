@@ -10,8 +10,10 @@ pub(crate) mod par;
 #[cfg(test)]
 mod tests;
 
-use driver::{Extreme, ExtremeOp, Find, Fold, FoldOp, Kernel, Predicate};
-use lanes::{GreaterLanes, GreaterOrNanLanes, LesserLanes, Reduce};
+pub(crate) use driver::Kernel;
+use driver::{Extreme, ExtremeOp, Find, Fold, FoldOp, Predicate};
+use lanes::{GreaterLanes, GreaterOrNanLanes, LesserLanes};
+pub(crate) use lanes::{LaneOp, MaxLanes, MinLanes, Reduce};
 
 use crate::PARALLEL_CHUNK_SIZE as CHUNK_SIZE;
 use crate::math::{Element, Float};
@@ -427,8 +429,9 @@ fn arg_extreme<T: ReduceElement, D: Direction, On: Threads<T>>(x: &[T]) -> Optio
     On::find::<Equal>(&x[start..], value).map(|i| start + i)
 }
 
-/// An element type with reduction kernels: `f32` or `f64`.
-trait ReduceElement:
+/// An element type with [`Kernel`]s: `f32` or `f64`. The reductions run on it,
+/// and the element-wise operations of `ops::update`.
+pub(crate) trait ReduceElement:
     Element
     + Float<Elem = Self>
     + Compare<Mask = bool>

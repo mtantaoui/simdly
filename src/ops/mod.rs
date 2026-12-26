@@ -3,26 +3,29 @@
 //! Reductions (`sum`, `min`, …) are in `reduce`.
 
 mod arith;
-// Always compiled: `math` uses `Compare`, though the slice comparisons
-// return `Vec`s.
-#[cfg_attr(
-    not(feature = "alloc"),
-    allow(dead_code, reason = "only `Compare` is used without `alloc`")
-)]
 mod cmp;
 #[cfg(feature = "rayon")]
 pub(crate) mod par;
+mod update;
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 pub(crate) use arith::Arith;
 #[cfg(feature = "alloc")]
 use arith::BinaryOp;
 use arith::{AddOp, ArithElement, DivOp, MulOp, SubOp};
-pub(crate) use cmp::Compare;
 #[cfg(feature = "alloc")]
-use cmp::{CmpElement, CmpOp, EqOp, GeOp, GtOp, LeOp, LtOp, NeOp};
+use cmp::CmpOp;
+pub(crate) use cmp::Compare;
+use cmp::{CmpElement, EqOp, GeOp, GtOp, LeOp, LtOp, NeOp};
+
+#[cfg(feature = "alloc")]
+use update::MapOp;
+use update::{AxpbyOp, AxpyOp, ClampBoundsOp, Map, MaxOp, MinOp, MulAddOp, MulAddScalarOp, Select};
+
+use crate::reduce::ReduceElement;
 
 pub(crate) mod sealed {
     pub trait Sealed {}
@@ -35,10 +38,12 @@ pub(crate) mod sealed {
 ///
 /// Implemented for `[f32]` and `[f64]`, so it also applies to `Vec<f32>`,
 /// arrays and anything else that dereferences to a slice. Results are identical to the
-/// plain scalar loop, bit for bit.
+/// plain scalar loop, bit for bit, except those of the
+/// [multiply-add methods](#multiply-add).
 ///
-/// The `_assign` methods work in place, so they need no allocator; the others
-/// return a new `Vec` and need the `alloc` feature. The `_scalar` variants
+/// The `_assign` methods, `axpy` and `axpby` work in place, and the `_into`
+/// methods write to a slice, so they need no allocator; the others return a new
+/// `Vec` and need the `alloc` feature. The `_scalar` variants
 /// take one value as the right operand of every element.
 ///
 /// Comparisons follow NumPy (`numpy.less`, …) and Rust's operators: any
@@ -57,9 +62,21 @@ pub(crate) mod sealed {
 /// assert_eq!(b, [0.5, 1.5, 2.5]);
 /// ```
 ///
+/// # Multiply-add
+///
+/// `axpy`, `axpby`, `mul_add`, `mul_add_assign` and `mul_add_scalar_assign` use
+/// the CPU's fused multiply-add, with one rounding, on AVX2, AVX-512 and NEON.
+/// SSE4.1, wasm and the scalar backend have none and round the product too, so
+/// the last bits depend on the backend.
+///
+/// On each of them, an element `p·q + r·s` is within
+/// `ε·(|p·q| + |r·s|)` of the exact value (to first order in `ε = T::EPSILON`,
+/// and unless a product underflows). If the two terms nearly cancel, that is
+/// many ULPs of the result.
+///
 /// # Panics
 ///
-/// Every method taking a slice `rhs` panics if it and `self` have different
+/// Every method taking slices panics if one of them and `self` have different
 /// lengths.
 pub trait SliceExt<T>: sealed::Sealed {
     /// `self[i] + rhs[i]`.
@@ -191,6 +208,150 @@ pub trait SliceExt<T>: sealed::Sealed {
     /// `self[i] != rhs`; `true` if either is NaN.
     #[cfg(feature = "alloc")]
     fn not_equal_scalar(&self, rhs: T) -> Vec<bool>;
+
+    /// `self[i] += a * x[i]`. See [multiply-add](#multiply-add) for the error.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let mut y = [1.0_f64, 2.0, 3.0];
+    /// y.axpy(2.0, &[10.0, 20.0, 30.0]);
+    /// assert_eq!(y, [21.0, 42.0, 63.0]);
+    /// ```
+    fn axpy(&mut self, a: T, x: &[T]);
+
+    /// `self[i] = a * x[i] + b * self[i]`. See [multiply-add](#multiply-add) for
+    /// the error.
+    ///
+    /// The products are always computed: with `b = 0`, a NaN or an infinity in
+    /// `self` gives NaN.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let mut y = [1.0_f64, 2.0, 3.0];
+    /// y.axpby(2.0, &[10.0, 20.0, 30.0], -1.0);
+    /// assert_eq!(y, [19.0, 38.0, 57.0]);
+    /// ```
+    fn axpby(&mut self, a: T, x: &[T], b: T);
+
+    /// `self[i] * b[i] + c[i]`. See [multiply-add](#multiply-add) for the error.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let x = [1.0_f32, 2.0, 3.0];
+    /// assert_eq!(x.mul_add(&[4.0, 5.0, 6.0], &[0.5, 0.5, 0.5]), [4.5, 10.5, 18.5]);
+    /// ```
+    #[cfg(feature = "alloc")]
+    fn mul_add(&self, b: &[T], c: &[T]) -> Vec<T>;
+
+    /// `self[i] = self[i] * b[i] + c[i]`. See [multiply-add](#multiply-add) for
+    /// the error.
+    fn mul_add_assign(&mut self, b: &[T], c: &[T]);
+
+    /// `self[i] = a * self[i] + b`. See [multiply-add](#multiply-add) for the
+    /// error.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// // From [0, 1] to [-5, 5].
+    /// let mut x = [0.0_f64, 0.5, 1.0];
+    /// x.mul_add_scalar_assign(10.0, -5.0);
+    /// assert_eq!(x, [-5.0, 0.0, 5.0]);
+    /// ```
+    fn mul_add_scalar_assign(&mut self, a: T, b: T);
+
+    /// The smaller of `self[i]` and `rhs[i]`, in `self[i]`.
+    ///
+    /// A NaN is ignored: the result is the other element, and NaN only if both
+    /// are. `-0.0` is smaller than `+0.0`. So the order of the operands does not
+    /// matter. For the smallest element of one slice, see
+    /// [`SliceReduce::min`](crate::SliceReduce::min).
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let mut x = [1.0_f32, 5.0, f32::NAN];
+    /// x.min_assign(&[2.0, 3.0, 4.0]);
+    /// assert_eq!(x, [1.0, 3.0, 4.0]);
+    /// ```
+    fn min_assign(&mut self, rhs: &[T]);
+
+    /// The larger of `self[i]` and `rhs[i]`, in `self[i]`, with the rules of
+    /// [`min_assign`](Self::min_assign).
+    fn max_assign(&mut self, rhs: &[T]);
+
+    /// `self[i]` clamped to `[lo[i], hi[i]]`: a projection onto a box.
+    ///
+    /// An element less than `lo[i]` becomes `lo[i]`, then one greater than
+    /// `hi[i]` becomes `hi[i]`; the others keep their bits. NaN elements stay
+    /// NaN. A bound can be infinite, or NaN, for no bound on that side. For the
+    /// same bounds everywhere, see
+    /// [`SliceMath::clamp_in_place`](crate::SliceMath::clamp_in_place).
+    ///
+    /// Bounds with `lo[i] > hi[i]` are a mistake: they panic with debug
+    /// assertions, and give `hi[i]` without.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let mut x = [-1.0_f64, 0.5, 7.0];
+    /// x.clamp_bounds_assign(&[0.0, 0.0, 0.0], &[1.0, 1.0, f64::INFINITY]);
+    /// assert_eq!(x, [0.0, 0.5, 7.0]);
+    /// ```
+    fn clamp_bounds_assign(&mut self, lo: &[T], hi: &[T]);
+
+    /// `self[i] = other[i]` where `mask[i]` is `true`; other elements stay.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// // Keep the better of two candidates, by cost.
+    /// let mut best = [1.0_f64, 2.0, 3.0];
+    /// let mut better = [false; 3];
+    /// [0.1_f64, 0.9, 0.2].less_into(&[0.5, 0.5, 0.5], &mut better);
+    /// best.select_assign(&better, &[10.0, 20.0, 30.0]);
+    /// assert_eq!(best, [10.0, 2.0, 30.0]);
+    /// ```
+    fn select_assign(&mut self, mask: &[bool], other: &[T]);
+
+    /// `out[i] = self[i] < rhs[i]`.
+    fn less_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// `out[i] = self[i] <= rhs[i]`.
+    fn less_equal_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// `out[i] = self[i] > rhs[i]`.
+    fn greater_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// `out[i] = self[i] >= rhs[i]`.
+    fn greater_equal_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// `out[i] = self[i] == rhs[i]`.
+    fn equal_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// `out[i] = self[i] != rhs[i]`; `true` if either is NaN.
+    fn not_equal_into(&self, rhs: &[T], out: &mut [bool]);
+
+    /// `out[i] = self[i] < rhs`.
+    fn less_scalar_into(&self, rhs: T, out: &mut [bool]);
+
+    /// `out[i] = self[i] <= rhs`.
+    fn less_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
+
+    /// `out[i] = self[i] > rhs`.
+    fn greater_scalar_into(&self, rhs: T, out: &mut [bool]);
+
+    /// `out[i] = self[i] >= rhs`.
+    fn greater_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
+
+    /// `out[i] = self[i] == rhs`.
+    fn equal_scalar_into(&self, rhs: T, out: &mut [bool]);
+
+    /// `out[i] = self[i] != rhs`; `true` if either is NaN.
+    fn not_equal_scalar_into(&self, rhs: T, out: &mut [bool]);
 }
 
 macro_rules! impl_slice_ext {
@@ -360,6 +521,113 @@ macro_rules! impl_slice_ext {
                 fn not_equal_scalar(&self, rhs: $T) -> Vec<bool> {
                     cmp_scalar_to_vec::<NeOp, _>(self, rhs)
                 }
+
+                #[inline]
+                fn axpy(&mut self, a: $T, x: &[$T]) {
+                    <$T>::run(Map::<_, AxpyOp, 2, 1>::in_place(self, [x], [a]));
+                }
+
+                #[inline]
+                fn axpby(&mut self, a: $T, x: &[$T], b: $T) {
+                    <$T>::run(Map::<_, AxpbyOp, 2, 2>::in_place(self, [x], [a, b]));
+                }
+
+                #[cfg(feature = "alloc")]
+                #[inline]
+                fn mul_add(&self, b: &[$T], c: &[$T]) -> Vec<$T> {
+                    map_to_vec::<MulAddOp, _, 3>([self, b, c])
+                }
+
+                #[inline]
+                fn mul_add_assign(&mut self, b: &[$T], c: &[$T]) {
+                    <$T>::run(Map::<_, MulAddOp, 3, 0>::in_place(self, [b, c], []));
+                }
+
+                #[inline]
+                fn mul_add_scalar_assign(&mut self, a: $T, b: $T) {
+                    <$T>::run(Map::<_, MulAddScalarOp, 1, 2>::in_place(self, [], [a, b]));
+                }
+
+                #[inline]
+                fn min_assign(&mut self, rhs: &[$T]) {
+                    <$T>::run(Map::<_, MinOp, 2, 0>::in_place(self, [rhs], []));
+                }
+
+                #[inline]
+                fn max_assign(&mut self, rhs: &[$T]) {
+                    <$T>::run(Map::<_, MaxOp, 2, 0>::in_place(self, [rhs], []));
+                }
+
+                #[inline]
+                fn clamp_bounds_assign(&mut self, lo: &[$T], hi: &[$T]) {
+                    debug_check_bounds(lo, hi);
+                    <$T>::run(Map::<_, ClampBoundsOp, 3, 0>::in_place(self, [lo, hi], []));
+                }
+
+                #[inline]
+                fn select_assign(&mut self, mask: &[bool], other: &[$T]) {
+                    <$T>::run(Select::new(self, mask, other));
+                }
+
+                #[inline]
+                fn less_into(&self, rhs: &[$T], out: &mut [bool]) {
+                    <$T>::cmp_uninit::<LtOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn less_equal_into(&self, rhs: &[$T], out: &mut [bool]) {
+                    <$T>::cmp_uninit::<LeOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn greater_into(&self, rhs: &[$T], out: &mut [bool]) {
+                    <$T>::cmp_uninit::<GtOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn greater_equal_into(&self, rhs: &[$T], out: &mut [bool]) {
+                    <$T>::cmp_uninit::<GeOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn equal_into(&self, rhs: &[$T], out: &mut [bool]) {
+                    <$T>::cmp_uninit::<EqOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn not_equal_into(&self, rhs: &[$T], out: &mut [bool]) {
+                    <$T>::cmp_uninit::<NeOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn less_scalar_into(&self, rhs: $T, out: &mut [bool]) {
+                    <$T>::cmp_scalar_uninit::<LtOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn less_equal_scalar_into(&self, rhs: $T, out: &mut [bool]) {
+                    <$T>::cmp_scalar_uninit::<LeOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn greater_scalar_into(&self, rhs: $T, out: &mut [bool]) {
+                    <$T>::cmp_scalar_uninit::<GtOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn greater_equal_scalar_into(&self, rhs: $T, out: &mut [bool]) {
+                    <$T>::cmp_scalar_uninit::<GeOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn equal_scalar_into(&self, rhs: $T, out: &mut [bool]) {
+                    <$T>::cmp_scalar_uninit::<EqOp>(self, rhs, as_uninit(out));
+                }
+
+                #[inline]
+                fn not_equal_scalar_into(&self, rhs: $T, out: &mut [bool]) {
+                    <$T>::cmp_scalar_uninit::<NeOp>(self, rhs, as_uninit(out));
+                }
             }
         )*
     };
@@ -405,6 +673,42 @@ fn cmp_scalar_to_vec<Op: CmpOp, T: CmpElement>(a: &[T], b: T) -> Vec<bool> {
     out
 }
 
+#[cfg(feature = "alloc")]
+fn map_to_vec<Op: MapOp<N, 0>, T: ReduceElement, const N: usize>(src: [&[T]; N]) -> Vec<T> {
+    let len = src[0].len();
+    let mut out = Vec::with_capacity(len);
+    T::run(Map::<_, Op, N, 0>::uninit(
+        src,
+        [],
+        &mut out.spare_capacity_mut()[..len],
+    ));
+    // SAFETY: the kernel initialised the first `len` elements.
+    unsafe { out.set_len(len) };
+    out
+}
+
+/// `out` as the kernels take it. They only write initialised `bool`s.
+fn as_uninit(out: &mut [bool]) -> &mut [MaybeUninit<bool>] {
+    let (ptr, len) = (out.as_mut_ptr().cast(), out.len());
+    // SAFETY: `MaybeUninit<bool>` has the layout of `bool`. This crate's
+    // kernels never write an uninitialised value through it.
+    unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+}
+
+/// With debug assertions, panics if a lower bound is above its upper bound.
+#[inline]
+#[track_caller]
+fn debug_check_bounds<T: PartialOrd + core::fmt::Debug>(lo: &[T], hi: &[T]) {
+    if cfg!(debug_assertions) {
+        for (i, (lo, hi)) in lo.iter().zip(hi).enumerate() {
+            // Never true for a NaN bound, which is allowed.
+            if lo > hi {
+                panic!("clamp_bounds: lo[{i}] = {lo:?} > hi[{i}] = {hi:?}");
+            }
+        }
+    }
+}
+
 #[track_caller]
 fn check_lengths(lhs: usize, rhs: usize) {
     assert_eq!(
@@ -429,6 +733,23 @@ mod tests {
         assert!(panics(&mut || drop(a.div(&b))));
         #[cfg(feature = "alloc")]
         assert!(panics(&mut || drop(a.less(&b))));
+        #[cfg(feature = "alloc")]
+        assert!(panics(&mut || drop(a.mul_add(&a, &b))));
+        assert!(panics(&mut || c.axpy(1.0, &b)));
+        assert!(panics(&mut || c.axpby(1.0, &b, 1.0)));
+        assert!(panics(&mut || c.mul_add_assign(&b, &a)));
+        assert!(panics(&mut || c.mul_add_assign(&a, &b)));
+        assert!(panics(&mut || c.min_assign(&b)));
+        assert!(panics(&mut || c.max_assign(&b)));
+        assert!(panics(&mut || c.clamp_bounds_assign(&b, &a)));
+        assert!(panics(&mut || c.clamp_bounds_assign(&a, &b)));
+        assert!(panics(&mut || c.select_assign(&[true; 8], &a)));
+        assert!(panics(&mut || c.select_assign(&[true; 9], &b)));
+        assert!(panics(&mut || a.less_into(&b, &mut [false; 9])));
+        assert!(panics(&mut || a.less_into(&a, &mut [false; 8])));
+        assert!(panics(&mut || a.less_scalar_into(1.0, &mut [false; 8])));
+        // Nothing was written before the panics.
+        assert_eq!(c, a);
     }
 
     #[test]
@@ -443,5 +764,97 @@ mod tests {
         assert_eq!(w, [2.0, 4.0, 6.0]);
         #[cfg(feature = "alloc")]
         assert_eq!(w.less_scalar(4.0), [true, false, false]);
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "checked with debug assertions")]
+    #[should_panic(expected = "clamp_bounds: lo[1]")]
+    fn crossed_bounds_panic() {
+        [0.0_f64; 3].clamp_bounds_assign(&[0.0, 2.0, 0.0], &[1.0; 3]);
+    }
+
+    /// Each public method calls its own operation.
+    #[test]
+    fn public_updates() {
+        let x = [1.0_f64, -2.0, 3.0];
+        let run = |f: &dyn Fn(&mut [f64])| {
+            let mut y = [10.0, 20.0, -30.0];
+            f(&mut y);
+            y
+        };
+        assert_eq!(run(&|y| y.axpy(2.0, &x)), [12.0, 16.0, -24.0]);
+        assert_eq!(run(&|y| y.axpby(2.0, &x, 0.5)), [7.0, 6.0, -9.0]);
+        assert_eq!(
+            run(&|y| y.mul_add_assign(&x, &[1.0; 3])),
+            [11.0, -39.0, -89.0]
+        );
+        #[cfg(feature = "alloc")]
+        assert_eq!(x.mul_add(&[2.0; 3], &x), [3.0, -6.0, 9.0]);
+        assert_eq!(
+            run(&|y| y.mul_add_scalar_assign(0.5, 1.0)),
+            [6.0, 11.0, -14.0]
+        );
+        assert_eq!(run(&|y| y.min_assign(&x)), [1.0, -2.0, -30.0]);
+        assert_eq!(run(&|y| y.max_assign(&x)), [10.0, 20.0, 3.0]);
+        let nan = f64::NAN;
+        let clamp = |y: &mut [f64]| y.clamp_bounds_assign(&[-1.0, nan, -5.0], &[1.0, 2.0, nan]);
+        assert_eq!(run(&clamp), [1.0, 2.0, -5.0]);
+        assert_eq!(
+            run(&|y| y.select_assign(&[true, false, true], &x)),
+            [1.0, 20.0, 3.0]
+        );
+    }
+
+    /// The `_into` comparisons, against the operators.
+    #[test]
+    fn comparisons_into() {
+        let a: [f32; 37] =
+            core::array::from_fn(|i| if i % 5 == 0 { f32::NAN } else { (i % 3) as f32 });
+        let b: [f32; 37] = core::array::from_fn(|i| (i % 4) as f32);
+        type Into = fn(&[f32], &[f32], &mut [bool]);
+        type ScalarInto = fn(&[f32], f32, &mut [bool]);
+        type Op = fn(f32, f32) -> bool;
+        let cases: [(Into, ScalarInto, Op); 6] = [
+            (SliceExt::less_into, SliceExt::less_scalar_into, |a, b| {
+                a < b
+            }),
+            (
+                SliceExt::less_equal_into,
+                SliceExt::less_equal_scalar_into,
+                |a, b| a <= b,
+            ),
+            (
+                SliceExt::greater_into,
+                SliceExt::greater_scalar_into,
+                |a, b| a > b,
+            ),
+            (
+                SliceExt::greater_equal_into,
+                SliceExt::greater_equal_scalar_into,
+                |a, b| a >= b,
+            ),
+            (SliceExt::equal_into, SliceExt::equal_scalar_into, |a, b| {
+                a == b
+            }),
+            (
+                SliceExt::not_equal_into,
+                SliceExt::not_equal_scalar_into,
+                |a, b| a != b,
+            ),
+        ];
+        for (k, (into, scalar_into, op)) in cases.into_iter().enumerate() {
+            for start in [false, true] {
+                let mut out = [start; 37];
+                into(&a, &b, &mut out);
+                assert_eq!(out, core::array::from_fn(|i| op(a[i], b[i])), "case {k}");
+                let mut out = [start; 37];
+                scalar_into(&a, 1.0, &mut out);
+                assert_eq!(
+                    out,
+                    core::array::from_fn(|i| op(a[i], 1.0)),
+                    "scalar case {k}"
+                );
+            }
+        }
     }
 }

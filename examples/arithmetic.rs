@@ -29,6 +29,17 @@ fn main() {
     c.add_scalar_assign(0.5);
     println!("\na * b - a + 0.5, in place = {c:?}");
 
+    // Several operands at once, in place: y += 0.5·x, then y clamped to
+    // bounds of its own for each element.
+    let x = [2.0_f64, 4.0, 6.0];
+    let mut y = [1.0_f64, 1.0, 1.0];
+    y.axpy(0.5, &x);
+    println!("\ny + 0.5·x = {y:?}");
+    y.clamp_bounds_assign(&[0.0, 0.0, 5.0], &[1.5, f64::INFINITY, 9.0]);
+    println!("clamped   = {y:?}");
+    y.max_assign(&[4.0, 2.0, 1.0]);
+    println!("max       = {y:?}");
+
     // `f64` works the same way.
     let x = vec![0.1_f64, 0.2, 0.3];
     println!("\nf64: {x:?} + {x:?} = {:?}", x.add(&x));

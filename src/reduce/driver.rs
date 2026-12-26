@@ -29,7 +29,7 @@ use crate::math::{Element, Float};
 use crate::simd::SimdVector;
 
 /// A loop over slices of `T`, with its arguments.
-pub(super) trait Kernel<T> {
+pub(crate) trait Kernel<T> {
     /// The result.
     type Output;
 

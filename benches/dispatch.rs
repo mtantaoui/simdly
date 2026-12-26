@@ -1,5 +1,5 @@
 //! Cost of runtime backend selection, which every dispatched call pays, and
-//! what it means for short slices: `dot` and `sum` against a scalar loop the
+//! what it means for short slices: `dot`, `axpy` and `sum` against a scalar loop the
 //! compiler can inline.
 //!
 //! ```sh
@@ -9,7 +9,7 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use simdly::SliceReduce;
+use simdly::{SliceExt, SliceReduce};
 
 /// Feature detection (cached by `std`) plus the fastest-first checks.
 fn backend(c: &mut Criterion) {
@@ -28,6 +28,18 @@ fn short_slices(c: &mut Criterion) {
             b.iter(|| {
                 let (x, y) = (black_box(x), black_box(x));
                 x.iter().zip(y).fold(0.0, |sum, (x, y)| sum + x * y)
+            })
+        });
+        let mut y = x.to_vec();
+        group.bench_function(BenchmarkId::new("axpy/simdly", n), |b| {
+            b.iter(|| black_box(&mut y[..]).axpy(black_box(1e-9), black_box(x)))
+        });
+        group.bench_function(BenchmarkId::new("axpy/scalar", n), |b| {
+            b.iter(|| {
+                let a = black_box(1e-9);
+                for (y, x) in black_box(&mut y[..]).iter_mut().zip(black_box(x)) {
+                    *y += a * x;
+                }
             })
         });
         group.bench_function(BenchmarkId::new("sum/simdly", n), |b| {

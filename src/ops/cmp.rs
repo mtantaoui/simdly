@@ -23,6 +23,14 @@ pub(crate) trait Compare: Copy {
     fn ge(self, rhs: Self) -> Self::Mask;
     fn eq(self, rhs: Self) -> Self::Mask;
     fn ne(self, rhs: Self) -> Self::Mask;
+
+    /// The mask whose lane `i` is set if `src[i]` is `true`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support the type's ISA, and `src` must be valid for one read
+    /// per lane.
+    unsafe fn load_mask(src: *const bool) -> Self::Mask;
 }
 
 /// An element-wise comparison.
@@ -65,6 +73,12 @@ macro_rules! compare_float {
                 #[inline(always)]
                 fn ne(self, rhs: Self) -> bool {
                     self != rhs
+                }
+
+                #[inline(always)]
+                unsafe fn load_mask(src: *const bool) -> bool {
+                    // SAFETY: the caller guarantees `src` is valid for one read.
+                    unsafe { src.read() }
                 }
             }
         )*
@@ -296,6 +310,11 @@ cfg_simd! {
 cfg_x86! {
     mod x86 {
         use core::arch::x86_64::{
+            _mm_cvtepu8_epi32, _mm_cvtepu8_epi64, _mm_cvtsi32_si128, _mm_loadl_epi64,
+            _mm_loadu_si128, _mm_setzero_si128, _mm_sub_epi32, _mm_sub_epi64,
+            _mm256_cvtepu8_epi32, _mm256_cvtepu8_epi64, _mm256_setzero_si256, _mm256_sub_epi32,
+            _mm256_sub_epi64, _mm512_cvtepu8_epi32, _mm512_cvtepu8_epi64,
+            _mm512_test_epi32_mask, _mm512_test_epi64_mask,
             __m128i, _mm_and_si128, _mm_castsi128_ps, _mm_packs_epi16, _mm_packs_epi32,
             _mm_set1_epi8, _mm_shuffle_ps, _mm_storeu_si128, _mm_castpd_si128, _mm_castps_si128, _mm_cmpeq_pd, _mm_cmpeq_ps, _mm_cmpge_pd,
             _mm_cmpge_ps, _mm_cmpgt_pd, _mm_cmpgt_ps, _mm_cmple_pd, _mm_cmple_ps, _mm_cmplt_pd,
@@ -317,10 +336,56 @@ cfg_x86! {
         pub(super) use crate::simd::avx512::{f32x16::F32x16, f64x8::F64x8};
         pub(super) use crate::simd::sse::{f32x4::F32x4, f64x2::F64x2};
 
+        /// `load_mask` for each register: widens the `bool` bytes, 0 or 1, to the
+        /// lanes. Negated, 1 is all ones; AVX-512 tests the lanes instead.
+        ///
+        /// # Safety
+        ///
+        /// The CPU must support the instructions' ISA, and `src` must be valid
+        /// for one byte per lane.
+        macro_rules! load_masks {
+            ($($name:ident -> $Mask:ty: |$src:ident| $body:expr;)*) => {
+                $(
+                    #[inline(always)]
+                    unsafe fn $name($src: *const u8) -> $Mask {
+                        // SAFETY: guaranteed by the caller.
+                        unsafe { $body }
+                    }
+                )*
+            };
+        }
+
+        load_masks! {
+            mask32x4 -> __m128i: |src| {
+                let bytes = _mm_cvtsi32_si128(src.cast::<i32>().read_unaligned());
+                _mm_sub_epi32(_mm_setzero_si128(), _mm_cvtepu8_epi32(bytes))
+            };
+            mask64x2 -> __m128i: |src| {
+                let bytes = _mm_cvtsi32_si128(src.cast::<u16>().read_unaligned().into());
+                _mm_sub_epi64(_mm_setzero_si128(), _mm_cvtepu8_epi64(bytes))
+            };
+            mask32x8 -> __m256i: |src| {
+                let lanes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(src.cast()));
+                _mm256_sub_epi32(_mm256_setzero_si256(), lanes)
+            };
+            mask64x4 -> __m256i: |src| {
+                let bytes = _mm_cvtsi32_si128(src.cast::<i32>().read_unaligned());
+                _mm256_sub_epi64(_mm256_setzero_si256(), _mm256_cvtepu8_epi64(bytes))
+            };
+            mask32x16 -> __mmask16: |src| {
+                let lanes = _mm512_cvtepu8_epi32(_mm_loadu_si128(src.cast()));
+                _mm512_test_epi32_mask(lanes, lanes)
+            };
+            mask64x8 -> __mmask8: |src| {
+                let lanes = _mm512_cvtepu8_epi64(_mm_loadl_epi64(src.cast()));
+                _mm512_test_epi64_mask(lanes, lanes)
+            };
+        }
+
         /// `impl Compare` for a register: AVX2 compares into a vector of
         /// all-ones / zero lanes (cast to integers), AVX-512 into a bit mask.
         macro_rules! compare {
-            ($V:ty, $cmp:ident, $cast:ident; $($method:ident: $pred:ident),* $(,)?) => {
+            ($V:ty, $load:ident, $cmp:ident, $cast:ident; $($method:ident: $pred:ident),* $(,)?) => {
                 impl Compare for $V {
                     type Mask = __m256i;
                     $(
@@ -331,9 +396,15 @@ cfg_x86! {
                             unsafe { $cast($cmp::<{ $pred }>(self.raw(), rhs.raw())) }
                         }
                     )*
+
+                    #[inline(always)]
+                    unsafe fn load_mask(src: *const bool) -> __m256i {
+                        // SAFETY: guaranteed by the caller.
+                        unsafe { $load(src.cast()) }
+                    }
                 }
             };
-            ($V:ty, $cmp:ident => $Mask:ty; $($method:ident: $pred:ident),* $(,)?) => {
+            ($V:ty, $load:ident, $cmp:ident => $Mask:ty; $($method:ident: $pred:ident),* $(,)?) => {
                 impl Compare for $V {
                     type Mask = $Mask;
                     $(
@@ -344,6 +415,12 @@ cfg_x86! {
                             unsafe { $cmp::<{ $pred }>(self.raw(), rhs.raw()) }
                         }
                     )*
+
+                    #[inline(always)]
+                    unsafe fn load_mask(src: *const bool) -> $Mask {
+                        // SAFETY: guaranteed by the caller.
+                        unsafe { $load(src.cast()) }
+                    }
                 }
             };
         }
@@ -367,21 +444,21 @@ cfg_x86! {
         }
 
         compare_all!(
-            [F32x8, _mm256_cmp_ps, _mm256_castps_si256]
-            [F64x4, _mm256_cmp_pd, _mm256_castpd_si256]
-            [F32x16, _mm512_cmp_ps_mask => __mmask16]
-            [F64x8, _mm512_cmp_pd_mask => __mmask8]
+            [F32x8, mask32x8, _mm256_cmp_ps, _mm256_castps_si256]
+            [F64x4, mask64x4, _mm256_cmp_pd, _mm256_castpd_si256]
+            [F32x16, mask32x16, _mm512_cmp_ps_mask => __mmask16]
+            [F64x8, mask64x8, _mm512_cmp_pd_mask => __mmask8]
         );
 
         /// `impl Compare` for an SSE register: one intrinsic per comparison.
         /// They match the AVX predicates above: ordered, except `!=`.
         macro_rules! compare_sse {
-            ($($V:ty, $cast:ident: $lt:ident, $le:ident, $gt:ident, $ge:ident, $eq:ident, $ne:ident);* $(;)?) => {
+            ($($V:ty, $load:ident, $cast:ident: $lt:ident, $le:ident, $gt:ident, $ge:ident, $eq:ident, $ne:ident);* $(;)?) => {
                 $(
-                    compare_sse!(@ $V, $cast; lt: $lt, le: $le, gt: $gt, ge: $ge, eq: $eq, ne: $ne);
+                    compare_sse!(@ $V, $load, $cast; lt: $lt, le: $le, gt: $gt, ge: $ge, eq: $eq, ne: $ne);
                 )*
             };
-            (@ $V:ty, $cast:ident; $($method:ident: $cmp:ident),*) => {
+            (@ $V:ty, $load:ident, $cast:ident; $($method:ident: $cmp:ident),*) => {
                 impl Compare for $V {
                     type Mask = __m128i;
                     $(
@@ -392,14 +469,20 @@ cfg_x86! {
                             unsafe { $cast($cmp(self.raw(), rhs.raw())) }
                         }
                     )*
+
+                    #[inline(always)]
+                    unsafe fn load_mask(src: *const bool) -> __m128i {
+                        // SAFETY: guaranteed by the caller.
+                        unsafe { $load(src.cast()) }
+                    }
                 }
             };
         }
 
         compare_sse!(
-            F32x4, _mm_castps_si128: _mm_cmplt_ps, _mm_cmple_ps, _mm_cmpgt_ps, _mm_cmpge_ps,
+            F32x4, mask32x4, _mm_castps_si128: _mm_cmplt_ps, _mm_cmple_ps, _mm_cmpgt_ps, _mm_cmpge_ps,
                 _mm_cmpeq_ps, _mm_cmpneq_ps;
-            F64x2, _mm_castpd_si128: _mm_cmplt_pd, _mm_cmple_pd, _mm_cmpgt_pd, _mm_cmpge_pd,
+            F64x2, mask64x2, _mm_castpd_si128: _mm_cmplt_pd, _mm_cmple_pd, _mm_cmpgt_pd, _mm_cmpge_pd,
                 _mm_cmpeq_pd, _mm_cmpneq_pd;
         );
 
@@ -698,7 +781,8 @@ cfg_neon! {
             vcgeq_f64, vcgtq_f32, vcgtq_f64, vcleq_f32, vcleq_f64, vcltq_f32, vcltq_f64,
             vdupq_n_u8, vmvnq_u32, vreinterpretq_u8_u16, vreinterpretq_u16_u32,
             vreinterpretq_u32_u64, vreinterpretq_u64_u32, vst1q_u8, vuzp1q_u8, vuzp1q_u16,
-            vuzp1q_u32,
+            vuzp1q_u32, vcreate_u8, vget_low_u16, vget_low_u32, vmovl_u8, vmovl_u16, vmovl_u32,
+            vtstq_u32, vtstq_u64,
         };
         use core::mem::MaybeUninit;
 
@@ -709,7 +793,7 @@ cfg_neon! {
         /// comparisons are ordered (false if either side is NaN); `!=` is
         /// the negation of `==`, so true if either side is NaN.
         macro_rules! compare {
-            ($V:ty: $Mask:ty, $not:ident; $($method:ident: $cmp:ident),* $(,)?) => {
+            ($V:ty: $Mask:ty, $load:ident, $not:ident; $($method:ident: $cmp:ident),* $(,)?) => {
                 impl Compare for $V {
                     type Mask = $Mask;
                     $(
@@ -724,14 +808,53 @@ cfg_neon! {
                     fn ne(self, rhs: Self) -> $Mask {
                         $not(self.eq(rhs))
                     }
+
+                    #[inline(always)]
+                    unsafe fn load_mask(src: *const bool) -> $Mask {
+                        // SAFETY: guaranteed by the caller.
+                        unsafe { $load(src.cast()) }
+                    }
                 }
             };
         }
 
-        compare!(F32x4: uint32x4_t, not32;
+        compare!(F32x4: uint32x4_t, mask32, not32;
             lt: vcltq_f32, le: vcleq_f32, gt: vcgtq_f32, ge: vcgeq_f32, eq: vceqq_f32);
-        compare!(F64x2: uint64x2_t, not64;
+        compare!(F64x2: uint64x2_t, mask64, not64;
             lt: vcltq_f64, le: vcleq_f64, gt: vcgtq_f64, ge: vcgeq_f64, eq: vceqq_f64);
+
+        /// Widens four `bool` bytes to lanes, and sets those that are not 0.
+        ///
+        /// # Safety
+        ///
+        /// `src` must be valid for four reads.
+        #[inline(always)]
+        unsafe fn mask32(src: *const u8) -> uint32x4_t {
+            // SAFETY: NEON is enabled at compile time; the caller guarantees
+            // the read.
+            unsafe {
+                let bytes = vcreate_u8(src.cast::<u32>().read_unaligned().into());
+                let lanes = vmovl_u16(vget_low_u16(vmovl_u8(bytes)));
+                vtstq_u32(lanes, lanes)
+            }
+        }
+
+        /// [`mask32`] for two `bool` bytes.
+        ///
+        /// # Safety
+        ///
+        /// `src` must be valid for two reads.
+        #[inline(always)]
+        unsafe fn mask64(src: *const u8) -> uint64x2_t {
+            // SAFETY: NEON is enabled at compile time; the caller guarantees
+            // the read.
+            unsafe {
+                let bytes = vcreate_u8(src.cast::<u16>().read_unaligned().into());
+                let lanes = vmovl_u16(vget_low_u16(vmovl_u8(bytes)));
+                let lanes = vmovl_u32(vget_low_u32(lanes));
+                vtstq_u64(lanes, lanes)
+            }
+        }
 
         #[inline(always)]
         fn not32(m: uint32x4_t) -> uint32x4_t {
@@ -839,6 +962,8 @@ cfg_wasm! {
             f32x4_eq, f32x4_ge, f32x4_gt, f32x4_le, f32x4_lt, f32x4_ne, f64x2_eq, f64x2_ge,
             f64x2_gt, f64x2_le, f64x2_lt, f64x2_ne, i8x16_narrow_i16x8, i16x8_narrow_i32x4,
             i32x4_shuffle, u8x16_splat, v128, v128_and, v128_store,
+            i32x4_neg, i64x2_neg, u16x8_extend_low_u8x16, u16x8_splat, u32x4_extend_low_u16x8, u32x4_splat,
+            u64x2_extend_low_u32x4,
         };
         use core::mem::MaybeUninit;
 
@@ -848,7 +973,7 @@ cfg_wasm! {
         /// `impl Compare` for a register: all-ones / zero lanes. Ordered
         /// (false if either side is NaN), except `!=`, which is true then.
         macro_rules! compare {
-            ($V:ty; $($method:ident: $cmp:ident),* $(,)?) => {
+            ($V:ty, $load:ident; $($method:ident: $cmp:ident),* $(,)?) => {
                 impl Compare for $V {
                     type Mask = v128;
                     $(
@@ -857,14 +982,45 @@ cfg_wasm! {
                             $cmp(self.raw(), rhs.raw())
                         }
                     )*
+
+                    #[inline(always)]
+                    unsafe fn load_mask(src: *const bool) -> v128 {
+                        // SAFETY: guaranteed by the caller.
+                        unsafe { $load(src.cast()) }
+                    }
                 }
             };
         }
 
-        compare!(F32x4;
+        compare!(F32x4, mask32;
             lt: f32x4_lt, le: f32x4_le, gt: f32x4_gt, ge: f32x4_ge, eq: f32x4_eq, ne: f32x4_ne);
-        compare!(F64x2;
+        compare!(F64x2, mask64;
             lt: f64x2_lt, le: f64x2_le, gt: f64x2_gt, ge: f64x2_ge, eq: f64x2_eq, ne: f64x2_ne);
+
+        /// Widens four `bool` bytes, 0 or 1, to lanes; negated, 1 is all ones.
+        ///
+        /// # Safety
+        ///
+        /// `src` must be valid for four reads.
+        #[inline(always)]
+        unsafe fn mask32(src: *const u8) -> v128 {
+            // SAFETY: guaranteed by the caller.
+            let bytes = u32x4_splat(unsafe { src.cast::<u32>().read_unaligned() });
+            i32x4_neg(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(bytes)))
+        }
+
+        /// [`mask32`] for two `bool` bytes.
+        ///
+        /// # Safety
+        ///
+        /// `src` must be valid for two reads.
+        #[inline(always)]
+        unsafe fn mask64(src: *const u8) -> v128 {
+            // SAFETY: guaranteed by the caller.
+            let bytes = u16x8_splat(unsafe { src.cast::<u16>().read_unaligned() });
+            let lanes = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(bytes));
+            i64x2_neg(u64x2_extend_low_u32x4(lanes))
+        }
 
         /// Narrows four registers of 32-bit lane masks to 16 `bool` bytes, in
         /// order: signed saturation keeps -1 as -1 (i32 -> i16 -> i8).

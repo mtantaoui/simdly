@@ -48,6 +48,12 @@ pub(crate) trait Float: Arith + Neg<Output = Self> + Compare + Abs + Floor + Sqr
     /// The bits of every lane, ANDed with `mask`.
     fn and_bits(self, mask: Bits<Self>) -> Self;
 
+    /// The bits of `self` ANDed with those of `other`.
+    fn bitand(self, other: Self) -> Self;
+
+    /// The bits of `self` ORed with those of `other`.
+    fn bitor(self, other: Self) -> Self;
+
     /// `c − self · b`, **exactly** whenever the result is a float, as for
     /// the remainder of a division (`c = num`, `b = den`, `self ≈ num/den`):
     /// a fused multiply-add where [`mul_add`](Self::mul_add) is fused,
@@ -194,6 +200,16 @@ macro_rules! float_scalar {
                 #[inline(always)]
                 fn and_bits(self, mask: $Bits) -> $T {
                     $T::from_bits(self.to_bits() & mask)
+                }
+
+                #[inline(always)]
+                fn bitand(self, other: $T) -> $T {
+                    $T::from_bits(self.to_bits() & other.to_bits())
+                }
+
+                #[inline(always)]
+                fn bitor(self, other: $T) -> $T {
+                    $T::from_bits(self.to_bits() | other.to_bits())
                 }
 
                 #[inline(always)]
@@ -370,6 +386,18 @@ cfg_x86! {
                         // SAFETY: a register of this type exists, so its ISA
                         // is available.
                         unsafe { $V::from_raw($and) }
+                    }
+
+                    #[inline(always)]
+                    fn bitand(self, other: Self) -> Self {
+                        // SAFETY: a register of this type exists, so its ISA is available.
+                        unsafe { $V::from_raw($fromi($andi($toi(self.raw()), $toi(other.raw())))) }
+                    }
+
+                    #[inline(always)]
+                    fn bitor(self, other: Self) -> Self {
+                        // SAFETY: a register of this type exists, so its ISA is available.
+                        unsafe { $V::from_raw($fromi($or($toi(self.raw()), $toi(other.raw())))) }
                     }
 
                     #[inline(always)]
@@ -648,6 +676,18 @@ cfg_neon! {
                         }
 
                         #[inline(always)]
+                        fn bitand(self, other: Self) -> Self {
+                            // SAFETY: NEON is enabled at compile time.
+                            unsafe { $V::from_raw($from_bits($and($to_bits(self.raw()), $to_bits(other.raw())))) }
+                        }
+
+                        #[inline(always)]
+                        fn bitor(self, other: Self) -> Self {
+                            // SAFETY: NEON is enabled at compile time.
+                            unsafe { $V::from_raw($from_bits($orr($to_bits(self.raw()), $to_bits(other.raw())))) }
+                        }
+
+                        #[inline(always)]
                         fn residual(self, b: Self, c: Self) -> Self {
                             // SAFETY: NEON is enabled at compile time.
                             unsafe { $V::from_raw($fms(c.raw(), self.raw(), b.raw())) }
@@ -794,6 +834,18 @@ cfg_wasm! {
                         fn and_bits(self, mask: $Bits) -> Self {
                             // SAFETY: `simd128` is enabled at compile time.
                             unsafe { $V::from_raw(v128_and(self.raw(), $splat(mask))) }
+                        }
+
+                        #[inline(always)]
+                        fn bitand(self, other: Self) -> Self {
+                            // SAFETY: `simd128` is enabled at compile time.
+                            unsafe { $V::from_raw(v128_and(self.raw(), other.raw())) }
+                        }
+
+                        #[inline(always)]
+                        fn bitor(self, other: Self) -> Self {
+                            // SAFETY: `simd128` is enabled at compile time.
+                            unsafe { $V::from_raw(v128_or(self.raw(), other.raw())) }
                         }
 
                         #[inline(always)]

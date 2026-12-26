@@ -7,8 +7,8 @@
 SIMD implementations of mathematical functions, reductions and matrix
 multiplication for Rust, with a documented worst-case error bound for every function.
 
-simdly provides element-wise arithmetic, comparisons (like
-NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
+simdly provides element-wise arithmetic, multiply-add (`axpy`, …), comparisons (like
+NumPy's), selection by a mask, `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
 products of row-major matrices, on every backend; see
 [Supported operations](#supported-operations).
 
@@ -47,7 +47,9 @@ SSE4.1, then scalar).
 |------------------------------------------------|---------|------|--------|------|------|--------|
 | Arithmetic: `add` `sub` `mul` `div`, `_assign` | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | Arithmetic with a scalar: `add_scalar` … `div_scalar`, `_assign` | ✅ | ✅ | ✅     | ✅ | ✅   | ✅ |
-| Comparisons: `less` … `not_equal`, `_scalar`   | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
+| Comparisons: `less` … `not_equal`, `_scalar`, `_into` | ✅ | ✅ | ✅     | ✅   | ✅   | ✅     |
+| Multiply-add: `axpy`, `axpby`, `mul_add`, `mul_add_assign`, `mul_add_scalar_assign` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Element-wise: `min_assign`, `max_assign`, `clamp_bounds_assign`, `select_assign` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `abs`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `acos`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `asin`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |

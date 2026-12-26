@@ -191,6 +191,28 @@ fn less(c: &mut Criterion) {
     );
     group.finish();
 
+    let mut group = c.benchmark_group("less_into");
+    for &len in LENS {
+        let ((a, b), mut out) = (inputs::<f32>(len), vec![false; len]);
+        group.throughput(Throughput::Elements(len as u64));
+        group.bench_function(BenchmarkId::new("simdly/f32", len), |bench| {
+            bench.iter(|| black_box(&a).less_into(black_box(&b), black_box(&mut out)))
+        });
+        group.bench_function(BenchmarkId::new("scalar/f32", len), |bench| {
+            bench.iter(|| {
+                let (a, b) = (black_box(&a), black_box(&b));
+                for ((out, a), b) in black_box(&mut out).iter_mut().zip(a).zip(b) {
+                    *out = a < b;
+                }
+            })
+        });
+        #[cfg(feature = "rayon")]
+        group.bench_function(BenchmarkId::new("par/f32", len), |bench| {
+            bench.iter(|| black_box(&a).par_less_into(black_box(&b), black_box(&mut out)))
+        });
+    }
+    group.finish();
+
     let mut group = c.benchmark_group("less_scalar");
     scalar::<f32>(
         &mut group,
