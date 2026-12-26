@@ -1,6 +1,6 @@
 //! # simdly
 //!
-//! Element-wise maths and matrix products on `f32` and `f64` slices with SIMD
+//! Element-wise maths, reductions and matrix products on `f32` and `f64` slices with SIMD
 //! instructions, and a documented worst-case error for every function.
 //!
 //! ## Example
@@ -25,7 +25,8 @@
 //! [`SliceMath`]. Each function returns a new `Vec` (with the `alloc`
 //! feature, on by default) and has an in-place variant (`_assign` for
 //! arithmetic, `_in_place` for math). Matrix products of row-major matrices
-//! are in [`SliceMatMul`] (with `alloc`).
+//! are in [`SliceMatMul`] (with `alloc`). Reductions to one value, such as sums
+//! and minima, are in [`SliceReduce`].
 //!
 //! ## Functions
 //!
@@ -41,10 +42,11 @@
 //! | Hyperbolic                   | `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`                              |
 //! | Remainders                   | `fmod` `remainder`, and with one divisor: `fmod_scalar` `remainder_scalar` |
 //! | Special and activation       | `erf` `gelu` `sigmoid` `log_sigmoid` `softplus`                           |
+//! | Reductions                   | `sum` `asum` `dot` `nrm2` `amax` `min` `max` `argmin` `argmax` ([`SliceReduce`]) |
 //! | Matrix product               | `matmul` `matmul_into` `matmul_add_into` ([`SliceMatMul`])                 |
 //!
 //! Each function's page in [`SliceMath`] gives its error bound and special
-//! values; [`SliceMatMul`] gives the matrix product's.
+//! values, as do [`SliceReduce`]'s; [`SliceMatMul`] gives the matrix product's.
 //!
 //! ## Backends
 //!
@@ -69,10 +71,11 @@
 //! - `std` *(default)* — runtime CPU detection; implies `alloc`.
 //! - `alloc` — `Vec`-returning slice APIs ([`SliceExt`]'s `add`, …) and
 //!   [`SliceMatMul`].
-//! - `rayon` — [`ParSliceMath`], [`ParSliceExt`] and [`ParSliceMatMul`]: the
-//!   math functions, arithmetic, comparisons and matrix products on several
-//!   threads (`par_sin`, `par_add`, `par_matmul`, …) for long slices and
-//!   large matrices; implies `std`.
+//! - `rayon` — [`ParSliceMath`], [`ParSliceExt`], [`ParSliceReduce`] and
+//!   [`ParSliceMatMul`]: the math functions, arithmetic, comparisons,
+//!   reductions and matrix products on several threads (`par_sin`, `par_add`,
+//!   `par_sum`, `par_matmul`, …) for long slices and large matrices; implies
+//!   `std`.
 //!
 //! Without default features the crate is `no_std`.
 //!
@@ -82,6 +85,7 @@
     not(feature = "rayon"),
     doc = "[`ParSliceMath`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceMath.html",
     doc = "[`ParSliceExt`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceExt.html",
+    doc = "[`ParSliceReduce`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceReduce.html",
     doc = "[`ParSliceMatMul`]: https://docs.rs/simdly/latest/simdly/trait.ParSliceMatMul.html"
 )]
 #![cfg_attr(
@@ -105,6 +109,7 @@ mod math;
 #[cfg(feature = "alloc")]
 mod matmul;
 mod ops;
+mod reduce;
 
 pub use detect::{Backend, backend};
 pub use math::SliceMath;
@@ -117,6 +122,9 @@ pub use matmul::par::{PARALLEL_MATMUL_THRESHOLD, ParSliceMatMul};
 pub use ops::SliceExt;
 #[cfg(feature = "rayon")]
 pub use ops::par::ParSliceExt;
+pub use reduce::SliceReduce;
+#[cfg(feature = "rayon")]
+pub use reduce::par::ParSliceReduce;
 
 /// Length above which [`ParSliceMath`] splits a slice across threads (1 MiB
 /// of `f32`). Up to it, the `par_` functions run on the calling thread.
@@ -130,8 +138,9 @@ pub const PARALLEL_SIMD_THRESHOLD: usize = 262_144;
 pub(crate) const PARALLEL_EXT_THRESHOLD: usize = 2 * PARALLEL_SIMD_THRESHOLD;
 
 /// Elements per rayon task (64 KiB of `f32`): a multiple of every register
-/// width, so only the last chunk has a masked tail.
-#[cfg(feature = "rayon")]
+/// width, so only the last chunk has a masked tail. Reductions cut slices the
+/// same way on one thread, so changing it changes the results of `sum` and
+/// `dot`.
 pub(crate) const PARALLEL_CHUNK_SIZE: usize = 16_384;
 
 mod simd;

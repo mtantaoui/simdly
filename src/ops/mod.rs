@@ -1,6 +1,6 @@
 //! Element-wise arithmetic and comparisons on slices, through [`SliceExt`].
 //!
-//! Horizontal reductions (`sum`, `product`, `min`, `max`) are planned.
+//! Reductions (`sum`, `min`, …) are in `reduce`.
 
 mod arith;
 // Always compiled: `math` uses `Compare`, though the slice comparisons

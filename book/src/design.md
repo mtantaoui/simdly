@@ -16,6 +16,11 @@ by `std`) and runs the fastest backend available. Without `std`, only the
 features enabled at compile time count. `simdly::backend()` reports the
 backend in use.
 
+Picking the backend takes about 1.5 ns, which only shows on very short slices.
+On a Core Ultra 7 155H, `dot` on `f64` overtakes a scalar loop inlined in the
+caller between 16 and 32 elements, and `sum` between 32 and 64
+(`benches/dispatch.rs`).
+
 ## Registers and slices
 
 Each backend has one register type per element type (`F32x8`, `F64x4`, …).

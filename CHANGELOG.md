@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SliceReduce`: reductions of `f32` and `f64` slices, without allocation, on
+  every backend.
+  - `sum`, `asum`, `dot` and `nrm2`, with documented error bounds. `sum` and
+    `asum` give the same bits on every backend. `nrm2` does not overflow or
+    underflow in between.
+  - `min`, `max`, `argmin` and `argmax`, which ignore NaNs, and `amax`, the
+    largest absolute value, which is NaN if any element is.
+- `ParSliceReduce` (`rayon` feature): the same reductions on several threads
+  (`par_sum`, …), bit-identical to the single-threaded ones.
+
 ## [0.1.3] - 2026-11-29
 
 ### Added

@@ -30,6 +30,7 @@
 - [Natural logarithm `ln`](./functions/ln.md)
 - [Logarithm of one plus `log1p`](./functions/log1p.md)
 - [Matrix product `matmul`](./functions/matmul.md)
+- [Reductions: sums, norms and extremes](./functions/reductions.md)
 - [Logistic function `sigmoid`](./functions/sigmoid.md)
 - [`softplus` and `log_sigmoid`](./functions/softplus.md)
 - [Hyperbolic functions `sinh`, `cosh` and `tanh`](./functions/hyperbolic.md)

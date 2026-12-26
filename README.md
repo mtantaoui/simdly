@@ -4,11 +4,11 @@
 [![macOS](https://github.com/mtantaoui/simdly/actions/workflows/macos.yml/badge.svg)](https://github.com/mtantaoui/simdly/actions/workflows/macos.yml)
 [![Windows](https://github.com/mtantaoui/simdly/actions/workflows/windows.yml/badge.svg)](https://github.com/mtantaoui/simdly/actions/workflows/windows.yml)
 
-SIMD implementations of mathematical functions and matrix multiplication
-for Rust, with a documented worst-case error bound for every function.
+SIMD implementations of mathematical functions, reductions and matrix
+multiplication for Rust, with a documented worst-case error bound for every function.
 
 simdly provides element-wise arithmetic, comparisons (like
-NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, and matrix
+NumPy's), `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
 products of row-major matrices, on every backend; see
 [Supported operations](#supported-operations).
 
@@ -24,6 +24,12 @@ use simdly::SliceMath;
 
 let d = a.sub(&b).abs();  // [3.0, 3.0, 3.0]
 let e = a.sub_scalar(1.0); // [0.0, 1.0, 2.0]
+
+use simdly::SliceReduce;
+
+let s = a.sum();       // 6.0
+let p = a.dot(&b);     // 32.0
+let i = b.argmax();    // Some(2)
 
 use simdly::SliceMatMul;
 
@@ -75,6 +81,8 @@ SSE4.1, then scalar).
 | `cos`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `tan`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `sqrt`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
+| Sums: `sum`, `asum`, `dot`, `nrm2`             | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
+| Extremes: `min`, `max`, `amax`, `argmin`, `argmax` | ✅  | ✅   | ✅     | ✅   | ✅   | ✅     |
 | Matrix product: `matmul`, `matmul_into`, `matmul_add_into` | ✅ | ✅ | ✅  | ✅   | ✅   | ✅     |
 
 The [book](book/) explains the maths behind each function and collects the
@@ -117,14 +125,14 @@ RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release        # SSE4.1
 |---------|---------|-------------------------------------------------|
 | `std`   | yes     | runtime CPU detection; implies `alloc`          |
 | `alloc` | via `std` | `Vec`-returning slice APIs (`SliceExt::add`, …), matrix products (`SliceMatMul`) |
-| `rayon` | no      | `ParSliceMath`, `ParSliceExt`, `ParSliceMatMul`: `par_sin`, `par_add`, `par_matmul`, … on several threads; implies `std` |
+| `rayon` | no      | `ParSliceMath`, `ParSliceExt`, `ParSliceReduce`, `ParSliceMatMul`: `par_sin`, `par_add`, `par_sum`, `par_matmul`, … on several threads; implies `std` |
 
 With `default-features = false` the crate is `no_std`.
 
-With `rayon`, every math function, arithmetic operation and comparison
-has a `par_` twin that splits long slices across rayon's threads (above
+With `rayon`, every math function, arithmetic operation, comparison and
+reduction has a `par_` twin that splits long slices across rayon's threads (above
 `PARALLEL_SIMD_THRESHOLD`, 262 144 elements, for math; twice that for
-arithmetic and comparisons), with the same results bit for bit:
+arithmetic, comparisons and reductions), with the same results bit for bit:
 
 ```rust
 use simdly::{ParSliceExt, ParSliceMath};
