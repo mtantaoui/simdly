@@ -30,6 +30,21 @@ pub(crate) trait Float: Arith + Neg<Output = Self> + Compare + Abs + Floor + Sqr
     /// Lane-wise `if mask { a } else { b }`.
     fn select(mask: Self::Mask, a: Self, b: Self) -> Self;
 
+    /// Lane-wise `if self < other { self } else { other }`: `other` where
+    /// either is NaN, and for zeros of opposite signs. One instruction on x86
+    /// and wasm.
+    #[inline(always)]
+    fn lesser(self, other: Self) -> Self {
+        Self::select(self.lt(other), self, other)
+    }
+
+    /// Lane-wise `if self > other { self } else { other }`, as
+    /// [`lesser`](Self::lesser).
+    #[inline(always)]
+    fn greater(self, other: Self) -> Self {
+        Self::select(self.gt(other), self, other)
+    }
+
     /// The bits of every lane, ANDed with `mask`.
     fn and_bits(self, mask: Bits<Self>) -> Self;
 
@@ -108,6 +123,13 @@ pub(crate) trait Element: Copy {
     /// The smallest positive normal value.
     const MIN_POSITIVE: Self;
 
+    /// A power of two that brings the squares of numbers too large, or too
+    /// small, for their squares to be normal floats back into range: see
+    /// `nrm2`.
+    const SCALE_DOWN: Self;
+    /// `1 / SCALE_DOWN`.
+    const SCALE_UP: Self;
+
     /// `1.5 · 2^FRAC`: `(v + R) − R` rounds `v` to an integer, for
     /// `|v| < 2^(FRAC−1)`.
     const ROUND: Self;
@@ -119,6 +141,8 @@ impl Element for f32 {
     const SIGN: u32 = 1 << 31;
     const SPLIT: f32 = 4097.0; // 2^12 + 1
     const MIN_POSITIVE: f32 = f32::MIN_POSITIVE;
+    const SCALE_DOWN: f32 = f32::from_bits((127 - 96) << 23); // 2^-96
+    const SCALE_UP: f32 = f32::from_bits((127 + 96) << 23);
     const ROUND: f32 = 12_582_912.0; // 1.5 · 2^23
 
     #[inline(always)]
@@ -133,6 +157,8 @@ impl Element for f64 {
     const SIGN: u64 = 1 << 63;
     const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
     const MIN_POSITIVE: f64 = f64::MIN_POSITIVE;
+    const SCALE_DOWN: f64 = f64::from_bits((1023 - 600) << 52); // 2^-600
+    const SCALE_UP: f64 = f64::from_bits((1023 + 600) << 52);
     const ROUND: f64 = 6_755_399_441_055_744.0; // 1.5 · 2^52
 
     #[inline(always)]
@@ -234,7 +260,7 @@ float_scalar!(f32: u32, 23, 127, f64: u64, 52, 1023);
 cfg_x86! {
     mod x86 {
         use core::arch::x86_64::{
-            __m128i, _mm_and_si128, _mm_blendv_pd, _mm_blendv_ps, _mm_castpd_si128,
+            __m128i, _mm_and_si128, _mm256_min_ps, _mm256_max_ps, _mm256_min_pd, _mm256_max_pd, _mm512_min_ps, _mm512_max_ps, _mm512_min_pd, _mm512_max_pd, _mm_min_ps, _mm_max_ps, _mm_min_pd, _mm_max_pd, _mm_blendv_pd, _mm_blendv_ps, _mm_castpd_si128,
             _mm_castps_si128, _mm_castsi128_pd, _mm_castsi128_ps, _mm_cmpgt_epi32, _mm_cvtpd_ps,
             _mm_cvtps_pd, _mm_movehl_ps, _mm_movelh_ps, _mm_movemask_epi8, _mm_or_si128,
             _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi32,
@@ -296,6 +322,7 @@ cfg_x86! {
                 $V:ident: $T:ident, $Bits:ident, $Mask:ty;
                 fma: $fma:ident $(($fmadd:ident, $fnmadd:ident))?,
                 select: |$m:ident, $a:ident, $b:ident| $select:expr,
+                lesser: $min:ident, greater: $max:ident,
                 and: |$v:ident, $bits:ident| $and:expr,
                 sign: |$s:ident| $sign:expr,
                 any: |$k:ident| $any:expr,
@@ -320,6 +347,21 @@ cfg_x86! {
                         // SAFETY: a register of this type exists, so its ISA
                         // is available.
                         unsafe { $V::from_raw($select) }
+                    }
+
+                    /// `min` returns its second operand unless the first is
+                    /// less.
+                    #[inline(always)]
+                    fn lesser(self, other: Self) -> Self {
+                        // SAFETY: a register of this type exists, so its ISA
+                        // is available.
+                        unsafe { $V::from_raw($min(self.raw(), other.raw())) }
+                    }
+
+                    #[inline(always)]
+                    fn greater(self, other: Self) -> Self {
+                        // SAFETY: as for `lesser`.
+                        unsafe { $V::from_raw($max(self.raw(), other.raw())) }
                     }
 
                     #[inline(always)]
@@ -395,6 +437,7 @@ cfg_x86! {
         float_x86!(F32x8: f32, u32, __m256i;
             fma: fused(_mm256_fmadd_ps, _mm256_fnmadd_ps),
             select: |m, a, b| _mm256_blendv_ps(b, a, _mm256_castsi256_ps(m)),
+            lesser: _mm256_min_ps, greater: _mm256_max_ps,
             and: |v, bits| _mm256_castsi256_ps(_mm256_and_si256(
                 _mm256_castps_si256(v),
                 _mm256_set1_epi32(bits as i32),
@@ -408,6 +451,7 @@ cfg_x86! {
         float_x86!(F64x4: f64, u64, __m256i;
             fma: fused(_mm256_fmadd_pd, _mm256_fnmadd_pd),
             select: |m, a, b| _mm256_blendv_pd(b, a, _mm256_castsi256_pd(m)),
+            lesser: _mm256_min_pd, greater: _mm256_max_pd,
             and: |v, bits| _mm256_castsi256_pd(_mm256_and_si256(
                 _mm256_castpd_si256(v),
                 _mm256_set1_epi64x(bits as i64),
@@ -421,6 +465,7 @@ cfg_x86! {
         float_x86!(F32x16: f32, u32, __mmask16;
             fma: fused(_mm512_fmadd_ps, _mm512_fnmadd_ps),
             select: |m, a, b| _mm512_mask_blend_ps(m, b, a),
+            lesser: _mm512_min_ps, greater: _mm512_max_ps,
             and: |v, bits| _mm512_castsi512_ps(_mm512_and_si512(
                 _mm512_castps_si512(v),
                 _mm512_set1_epi32(bits as i32),
@@ -434,6 +479,7 @@ cfg_x86! {
         float_x86!(F64x8: f64, u64, __mmask8;
             fma: fused(_mm512_fmadd_pd, _mm512_fnmadd_pd),
             select: |m, a, b| _mm512_mask_blend_pd(m, b, a),
+            lesser: _mm512_min_pd, greater: _mm512_max_pd,
             and: |v, bits| _mm512_castsi512_pd(_mm512_and_si512(
                 _mm512_castpd_si512(v),
                 _mm512_set1_epi64(bits as i64),
@@ -447,6 +493,7 @@ cfg_x86! {
         float_x86!(F32x4: f32, u32, __m128i;
             fma: unfused,
             select: |m, a, b| _mm_blendv_ps(b, a, _mm_castsi128_ps(m)),
+            lesser: _mm_min_ps, greater: _mm_max_ps,
             and: |v, bits| _mm_castsi128_ps(_mm_and_si128(
                 _mm_castps_si128(v),
                 _mm_set1_epi32(bits as i32),
@@ -462,6 +509,7 @@ cfg_x86! {
         float_x86!(F64x2: f64, u64, __m128i;
             fma: unfused,
             select: |m, a, b| _mm_blendv_pd(b, a, _mm_castsi128_pd(m)),
+            lesser: _mm_min_pd, greater: _mm_max_pd,
             and: |v, bits| _mm_castsi128_pd(_mm_and_si128(
                 _mm_castpd_si128(v),
                 _mm_set1_epi64x(bits as i64),
@@ -675,7 +723,7 @@ cfg_neon! {
 cfg_wasm! {
     mod wasm {
         use core::arch::wasm32::{
-            f32x4_demote_f64x2_zero, f64x2_promote_low_f32x4, i32x4_shr, i32x4_shuffle, i64x2_shr,
+            f32x4_demote_f64x2_zero, f32x4_pmax, f32x4_pmin, f64x2_pmax, f64x2_pmin, f64x2_promote_low_f32x4, i32x4_shr, i32x4_shuffle, i64x2_shr,
             u32x4_shl, u32x4_shr, u32x4_splat, u64x2_shl, u64x2_shr, u64x2_splat, v128, v128_and,
             v128_any_true, v128_bitselect, v128_or,
         };
@@ -706,7 +754,7 @@ cfg_wasm! {
         /// and Dekker's exact product, as on SSE4.1.
         macro_rules! float_wasm {
             ($($V:ident: $T:ident, $Bits:ident, $FRAC:literal, $BIAS:literal, $splat:ident,
-                $shr:ident, $shl:ident, $sar:ident);* $(;)?) => {
+                $shr:ident, $shl:ident, $sar:ident, $pmin:ident, $pmax:ident);* $(;)?) => {
                 $(
                     impl Float for $V {
                         type Elem = $T;
@@ -726,6 +774,20 @@ cfg_wasm! {
                         fn select(mask: v128, a: Self, b: Self) -> Self {
                             // SAFETY: `simd128` is enabled at compile time.
                             unsafe { $V::from_raw(v128_bitselect(a.raw(), b.raw(), mask)) }
+                        }
+
+                        /// `pmin(a, b)` is `if b < a { b } else { a }`.
+                        #[inline(always)]
+                        fn lesser(self, other: Self) -> Self {
+                            // SAFETY: `simd128` is enabled at compile time.
+                            unsafe { $V::from_raw($pmin(other.raw(), self.raw())) }
+                        }
+
+                        /// `pmax(a, b)` is `if a < b { b } else { a }`.
+                        #[inline(always)]
+                        fn greater(self, other: Self) -> Self {
+                            // SAFETY: `simd128` is enabled at compile time.
+                            unsafe { $V::from_raw($pmax(other.raw(), self.raw())) }
                         }
 
                         #[inline(always)]
@@ -789,8 +851,10 @@ cfg_wasm! {
         }
 
         float_wasm!(
-            F32x4: f32, u32, 23, 127, u32x4_splat, u32x4_shr, u32x4_shl, i32x4_shr;
-            F64x2: f64, u64, 52, 1023, u64x2_splat, u64x2_shr, u64x2_shl, i64x2_shr;
+            F32x4: f32, u32, 23, 127, u32x4_splat, u32x4_shr, u32x4_shl, i32x4_shr,
+                f32x4_pmin, f32x4_pmax;
+            F64x2: f64, u64, 52, 1023, u64x2_splat, u64x2_shr, u64x2_shl, i64x2_shr,
+                f64x2_pmin, f64x2_pmax;
         );
     }
 }

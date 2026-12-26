@@ -3,7 +3,9 @@
 With the `rayon` feature, `ParSliceMath` runs every `SliceMath` function on
 several threads (`par_sin`, `par_hypot`, `par_exp_in_place`, …), and
 `ParSliceExt` every `SliceExt` operation (`par_add`, `par_mul_assign`,
-`par_less`, `par_equal_scalar`, …).
+`par_less`, `par_equal_scalar`, …). `ParSliceReduce` does the same for
+[reductions](./functions/reductions.md) (`par_sum`, `par_dot`, `par_argmin`, …),
+above the same length as `ParSliceExt`.
 
 ```toml
 [dependencies]

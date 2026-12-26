@@ -1,6 +1,6 @@
 [package]
 name = "simdly"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 # 1.89 stabilised the AVX-512 intrinsics.
 rust-version = "1.89"
@@ -29,8 +29,8 @@ default = ["std"]
 std = ["alloc"]
 # `Vec`-returning APIs (`SliceExt::add`, …).
 alloc = []
-# `ParSliceMath`, `ParSliceExt`: math, arithmetic and comparisons on several
-# threads, for long slices.
+# `ParSliceMath`, `ParSliceExt`, `ParSliceReduce`: math, arithmetic,
+# comparisons and reductions on several threads, for long slices.
 rayon = ["std", "dep:rayon"]
 
 [dependencies]
@@ -61,6 +61,11 @@ required-features = ["alloc"]
 
 [[bench]]
 name = "comparison"
+harness = false
+required-features = ["alloc"]
+
+[[bench]]
+name = "reduce"
 harness = false
 required-features = ["alloc"]
 
