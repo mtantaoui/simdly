@@ -44,6 +44,7 @@ cargo bench                          # all benchmarks, about 20 minutes
 cargo bench --bench math -- acos     # one group
 cargo bench --features rayon         # with the parallel results
 python3 tools/bench_table.py         # the tables of these pages
+tools/bench_all.sh                   # everything, matmul included, into bench-results/
 ```
 
 A machine with AVX-512 runs the AVX-512 backend; to measure AVX2 on it, use
