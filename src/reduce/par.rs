@@ -1,4 +1,4 @@
-//! [`ParSliceReduce`]: [`SliceReduce`](super::SliceReduce) on several
+//! [`ParSliceReduce`]: [`SliceReduce`] on several
 //! threads, from [`PARALLEL_EXT_THRESHOLD`] elements on.
 //!
 //! For sums, slices are cut along the tree in which the driver combines its
@@ -19,7 +19,7 @@ use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_EXT_THRESHOLD};
 /// that it is a whole subtree.
 const TASK_SIZE: usize = 4 * PARALLEL_CHUNK_SIZE;
 
-/// The reductions of [`SliceReduce`](crate::SliceReduce) on several threads,
+/// The reductions of [`SliceReduce`] on several threads,
 /// for `[f32]` and `[f64]` (with the `rayon` feature).
 ///
 /// Slices up to 524 288 elements (twice
@@ -37,27 +37,27 @@ const TASK_SIZE: usize = 4 * PARALLEL_CHUNK_SIZE;
 /// assert_eq!(x.par_argmax(), Some(0));
 /// ```
 pub trait ParSliceReduce<T>: crate::ops::sealed::Sealed {
-    /// [`SliceReduce::sum`](crate::SliceReduce::sum) on several threads.
+    /// [`SliceReduce::sum`] on several threads.
     fn par_sum(&self) -> T;
-    /// [`SliceReduce::asum`](crate::SliceReduce::asum) on several threads.
+    /// [`SliceReduce::asum`] on several threads.
     fn par_asum(&self) -> T;
-    /// [`SliceReduce::dot`](crate::SliceReduce::dot) on several threads.
+    /// [`SliceReduce::dot`] on several threads.
     ///
     /// # Panics
     ///
     /// If `rhs` and `self` have different lengths.
     fn par_dot(&self, rhs: &[T]) -> T;
-    /// [`SliceReduce::nrm2`](crate::SliceReduce::nrm2) on several threads.
+    /// [`SliceReduce::nrm2`] on several threads.
     fn par_nrm2(&self) -> T;
-    /// [`SliceReduce::amax`](crate::SliceReduce::amax) on several threads.
+    /// [`SliceReduce::amax`] on several threads.
     fn par_amax(&self) -> T;
-    /// [`SliceReduce::min`](crate::SliceReduce::min) on several threads.
+    /// [`SliceReduce::min`] on several threads.
     fn par_min(&self) -> Option<T>;
-    /// [`SliceReduce::max`](crate::SliceReduce::max) on several threads.
+    /// [`SliceReduce::max`] on several threads.
     fn par_max(&self) -> Option<T>;
-    /// [`SliceReduce::argmin`](crate::SliceReduce::argmin) on several threads.
+    /// [`SliceReduce::argmin`] on several threads.
     fn par_argmin(&self) -> Option<usize>;
-    /// [`SliceReduce::argmax`](crate::SliceReduce::argmax) on several threads.
+    /// [`SliceReduce::argmax`] on several threads.
     fn par_argmax(&self) -> Option<usize>;
 }
 
