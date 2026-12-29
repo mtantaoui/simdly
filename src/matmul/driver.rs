@@ -10,23 +10,25 @@
 //!         for ir in 0..mc step MR  microkernel → MR × NR tile of dst
 //! ```
 //!
-//! `dst` must be column-major (unit row stride): the kernel writes a tile's
-//! columns as whole registers. A row-major product is computed transposed
-//! (`Cᵀ = Bᵀ · Aᵀ`) by the caller.
+//! `dst` should be column-major (unit row stride): the kernel then writes a
+//! tile's columns as whole registers; otherwise each tile goes through a copy.
+//! The caller computes a row-major product transposed (`Cᵀ = Bᵀ · Aᵀ`).
 //!
 //! Everything here is `#[inline(always)]`, so the whole nest compiles into
 //! the backend's `#[target_feature]` function.
 
 use super::blocking::{Blocking, KC};
 use super::kernel::{
-    DOT_COLUMNS, InPlaceLhs, InPlaceRhs, PackedLhs, PackedRhs, dot_row, microkernel, store_tile,
+    DOT_COLUMNS, InPlaceLhs, InPlaceRhs, PackedLhs, PackedRhs, dot_row, microkernel, store_columns,
+    store_part,
 };
 use super::pack::{pack_lhs, pack_rhs};
 use super::view::{MatMut, MatRef};
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
-use super::{Accum, Strategy};
+use super::update::{Accum, Cover, Part, Update};
+use super::{MatMulElement, Strategy};
 use crate::math::Float;
 use crate::simd::SimdVector;
 
@@ -40,7 +42,7 @@ const IN_PLACE_BYTES: usize = 256 * 1024;
 /// over `k`: 16 KiB of `f32`, which stays in L1.
 const GEMV_ROWS: usize = 4096;
 
-/// `dst = lhs · rhs` (`Replace`) or `dst += lhs · rhs` (`Add`).
+/// `dst = α · lhs · rhs + β · dst`, on the part of `dst` that `update` keeps.
 ///
 /// See [`Strategy`] for how.
 ///
@@ -50,64 +52,65 @@ const GEMV_ROWS: usize = 4096;
 ///
 /// # Panics
 ///
-/// If the shapes do not match, or `dst` does not have a unit row stride.
+/// If the shapes do not match.
 #[inline(always)]
 pub(super) unsafe fn gemm<V: SimdVector + Float, const MV: usize, const NR: usize>(
     mut dst: MatMut<'_, V::Scalar>,
     lhs: MatRef<'_, V::Scalar>,
     rhs: MatRef<'_, V::Scalar>,
-    accum: Accum,
+    update: Update<V::Scalar>,
     strategy: Strategy,
 ) where
-    V::Scalar: Float + Default,
+    V::Scalar: Float + MatMulElement,
 {
     let (m, n, k) = (dst.rows, dst.cols, lhs.cols);
     assert!(
         lhs.rows == m && rhs.rows == k && rhs.cols == n,
         "shape mismatch"
     );
-    assert!(dst.rs == 1 || m <= 1, "dst must be column-major");
     if m == 0 || n == 0 {
         return;
     }
     if k == 0 {
-        if let Accum::Replace = accum {
-            dst.fill(Default::default());
-        }
-        return;
+        return update.without_product(dst);
     }
 
     let mr = MV * V::LANES;
-    let in_place = m * n * size_of::<V::Scalar>() <= IN_PLACE_BYTES && k <= KC && lhs.rs == 1;
+    // In place only for `α = 1` and into whole, contiguous columns: handling
+    // the rest there too takes registers from the kernel's loop, and up to a
+    // third of its speed. Packing handles everything.
+    let in_place = m * n * size_of::<V::Scalar>() <= IN_PLACE_BYTES
+        && k <= KC
+        && lhs.rs == 1
+        && (dst.rs == 1 || m == 1)
+        && update.alpha == MatMulElement::ONE
+        && update.part == Part::All;
     let blocking = match strategy {
         Strategy::Packed(Some(blocking)) => blocking,
-        Strategy::Auto if m == 1 && lhs.cs == 1 && rhs.rs == 1 => {
-            // SAFETY: the caller guarantees the ISA.
-            return unsafe { gemv_row::<V>(dst, lhs, rhs, accum) };
-        }
-        Strategy::Auto if n == 1 && lhs.rs == 1 => {
-            // SAFETY: the caller guarantees the ISA.
-            return unsafe { gemv_column::<V>(dst, lhs, rhs, accum) };
-        }
-        Strategy::Auto | Strategy::Packed(None) if in_place => {
+        // SAFETY: the caller guarantees the ISA.
+        Strategy::Row => return unsafe { gemv_row::<V>(dst, lhs, rhs, update) },
+        // SAFETY: the caller guarantees the ISA.
+        Strategy::Column => return unsafe { gemv_column::<V>(dst, lhs, rhs, update) },
+        Strategy::Packed(None) if in_place => {
+            if update.scale.is_some() {
+                dst.scale(update.scale, Part::All);
+            }
             // A tile one register tall when that covers every row: the full
             // tile's other registers would be padding. Each element still
             // gets the same multiply-adds.
             // SAFETY: the caller guarantees the ISA.
             return unsafe {
                 if m <= V::LANES {
-                    gemm_in_place::<V, 1, NR>(dst, lhs, rhs, accum)
+                    gemm_in_place::<V, 1, NR>(dst, lhs, rhs, update.accum)
                 } else {
-                    gemm_in_place::<V, MV, NR>(dst, lhs, rhs, accum)
+                    gemm_in_place::<V, MV, NR>(dst, lhs, rhs, update.accum)
                 }
             };
         }
-        Strategy::Auto | Strategy::Packed(None) => {
-            Blocking::new(m, n, k, mr, NR, size_of::<V::Scalar>())
-        }
+        Strategy::Packed(None) => Blocking::new(m, n, k, mr, NR, size_of::<V::Scalar>()),
     };
     // SAFETY: the caller guarantees the ISA.
-    unsafe { gemm_packed::<V, MV, NR>(dst, lhs, rhs, accum, blocking) }
+    unsafe { gemm_packed::<V, MV, NR>(dst, lhs, rhs, update, blocking) }
 }
 
 /// The packed loop nest (see the module docs). `m`, `n`, `k` are positive.
@@ -120,10 +123,10 @@ unsafe fn gemm_packed<V: SimdVector + Float, const MV: usize, const NR: usize>(
     mut dst: MatMut<'_, V::Scalar>,
     lhs: MatRef<'_, V::Scalar>,
     rhs: MatRef<'_, V::Scalar>,
-    accum: Accum,
+    update: Update<V::Scalar>,
     Blocking { mc, kc, nc }: Blocking,
 ) where
-    V::Scalar: Default,
+    V::Scalar: Float + MatMulElement,
 {
     let (m, n, k) = (dst.rows, dst.cols, lhs.cols);
     let mr = MV * V::LANES;
@@ -133,16 +136,16 @@ unsafe fn gemm_packed<V: SimdVector + Float, const MV: usize, const NR: usize>(
 
     for (jc, nb) in blocks(n, nc) {
         for (pc, kb) in blocks(k, kc) {
-            // The first pass writes or adds to `dst`; the later ones add.
-            let accum = if pc == 0 { accum } else { Accum::Add };
-            let packed = pack_rhs::<_, NR>(rhs_pack, rhs.block(pc, jc, kb, nb));
+            // The first pass applies `β`; the later ones add.
+            let update = if pc == 0 { update } else { update.then_add() };
+            let packed = pack_rhs::<_, NR>(rhs_pack, rhs.block(pc, jc, kb, nb), update.alpha);
             // SAFETY: the caller guarantees the ISA.
             unsafe {
                 multiply_packed::<V, MV, NR>(
                     dst.block(0, jc, m, nb),
                     lhs.block(0, pc, m, kb),
                     packed,
-                    accum,
+                    update.at(0, jc),
                     mc,
                     lhs_pack,
                 );
@@ -152,9 +155,9 @@ unsafe fn gemm_packed<V: SimdVector + Float, const MV: usize, const NR: usize>(
 }
 
 /// One pass of the nest over a packed block of the right operand:
-/// `dst = lhs · B` or `dst += lhs · B`, with `lhs` `m × kb`, `B` the
-/// `kb × n` block packed in `rhs_pack` (as [`pack_rhs`] returns it), and
-/// `dst` `m × n` with a unit row stride. `lhs` is packed `mc` rows at a time
+/// `dst = lhs · B + β · dst`, with `lhs` `m × kb`, `B` the `kb × n` block
+/// packed in `rhs_pack` (as [`pack_rhs`] returns it, already multiplied by
+/// `α`), and `dst` `m × n`. `lhs` is packed `mc` rows at a time
 /// into `lhs_pack`, which must hold `mc.min(m).next_multiple_of(MR) · kb`
 /// elements; `kb` is positive.
 ///
@@ -169,11 +172,11 @@ pub(super) unsafe fn multiply_packed<V: SimdVector + Float, const MV: usize, con
     mut dst: MatMut<'_, V::Scalar>,
     lhs: MatRef<'_, V::Scalar>,
     rhs_pack: &[V::Scalar],
-    accum: Accum,
+    update: Update<V::Scalar>,
     mc: usize,
     lhs_pack: &mut [MaybeUninit<V::Scalar>],
 ) where
-    V::Scalar: Default,
+    V::Scalar: Float + MatMulElement,
 {
     let (m, n, kb) = (dst.rows, dst.cols, lhs.cols);
     let mr = MV * V::LANES;
@@ -185,25 +188,86 @@ pub(super) unsafe fn multiply_packed<V: SimdVector + Float, const MV: usize, con
         lhs_pack.len() >= mc.min(m).next_multiple_of(mr) * kb,
         "lhs pack too short"
     );
+    // Decided here rather than for each tile, which would cost products with
+    // a small `kb` a third of their speed.
+    let whole = dst.rs == 1 && update.part == Part::All;
     for (ic, mb) in blocks(m, mc) {
+        let update = update.at(ic, 0);
+        if update.part.cover(mb, n) == Cover::None {
+            continue;
+        }
         // SAFETY: the caller guarantees the ISA; `lhs_pack` is long enough.
         unsafe { pack_lhs::<V, MV>(lhs_pack, lhs.block(ic, 0, mb, kb)) };
-        for (jr, cols) in blocks(n, NR) {
-            for (ir, rows) in blocks(mb, mr) {
-                // SAFETY: micro-panel `ir / MR` of the left block and `jr /
-                // NR` of the right one are inside the packs (`MR · kb` and
-                // `NR · kb` elements long; the left one was written by the
-                // packing just above); the tile's corner `(ic + ir, jr)`
-                // and its `rows × cols` extent are inside `dst`, whose row
-                // stride is 1.
-                unsafe {
-                    let tile = microkernel::<V, MV, NR>(
-                        kb,
-                        PackedLhs(lhs_pack.as_ptr().add(ir * kb).cast()),
-                        PackedRhs::<_, NR>(rhs_pack.as_ptr().add(jr * kb)),
-                    );
-                    let corner = dst.ptr(ic + ir, jr);
-                    store_tile::<V, MV, NR>(tile, corner, dst.cs, rows, cols, accum);
+        let dst = dst.block(ic, 0, mb, n);
+        // SAFETY: the caller guarantees the ISA. The panels of the left block
+        // that cover its `mb` rows were just written, and `rhs_pack` holds
+        // those that cover the `n` columns (checked above).
+        unsafe {
+            let (a, b) = (lhs_pack.as_ptr().cast(), rhs_pack.as_ptr());
+            if whole {
+                multiply_block::<V, MV, NR, true>(dst, a, b, kb, update);
+            } else {
+                multiply_block::<V, MV, NR, false>(dst, a, b, kb, update);
+            }
+        }
+    }
+}
+
+/// The two inner loops of the nest, on packed panels: those of the left block
+/// at `lhs`, `MR · kb` elements each, and of the right one at `rhs`,
+/// `NR · kb` each. `WHOLE` promises a `dst` with a unit row stride, all of
+/// which is updated.
+///
+/// # Safety
+///
+/// The CPU must support `V`'s ISA, and the panels must cover the rows and
+/// columns of `dst`.
+#[inline(always)]
+unsafe fn multiply_block<
+    V: SimdVector + Float,
+    const MV: usize,
+    const NR: usize,
+    const WHOLE: bool,
+>(
+    mut dst: MatMut<'_, V::Scalar>,
+    lhs: *const V::Scalar,
+    rhs: *const V::Scalar,
+    kb: usize,
+    update: Update<V::Scalar>,
+) where
+    V::Scalar: Float + MatMulElement,
+{
+    debug_assert!(!WHOLE || (dst.rs == 1 && update.part == Part::All));
+    let (mb, n, strides) = (dst.rows, dst.cols, (dst.rs, dst.cs));
+    for (jr, cols) in blocks(n, NR) {
+        if update.scale.is_some() {
+            let part = update.at(0, jr).part;
+            dst.block(0, jr, mb, cols).scale(update.scale, part);
+        }
+        for (ir, rows) in blocks(mb, MV * V::LANES) {
+            let part = update.at(ir, jr).part;
+            let cover = if WHOLE {
+                Cover::All
+            } else {
+                part.cover(rows, cols)
+            };
+            if cover == Cover::None {
+                continue;
+            }
+            // SAFETY: micro-panels `ir / MR` of the left block and `jr / NR`
+            // of the right one exist (the caller's promise); the tile's corner
+            // `(ir, jr)` and its `rows × cols` extent are inside `dst`.
+            unsafe {
+                let a = PackedLhs(lhs.add(ir * kb));
+                let b = PackedRhs::<_, NR>(rhs.add(jr * kb));
+                let corner = dst.ptr(ir, jr);
+                // A kernel each: LLVM keeps in memory a tile that both use.
+                if WHOLE || (cover == Cover::All && dst.rs == 1) {
+                    let tile = microkernel::<V, MV, NR>(kb, a, b);
+                    store_columns(tile, corner, strides.1, rows, cols, update.accum);
+                } else {
+                    let tile = microkernel::<V, MV, NR>(kb, a, b);
+                    store_part(tile, corner, strides, (rows, cols), update.accum, part);
                 }
             }
         }
@@ -244,8 +308,7 @@ unsafe fn gemm_in_place<V: SimdVector + Float, const MV: usize, const NR: usize>
 /// Columns of the narrow tile for the last strip of an in-place product.
 const NARROW: usize = 2;
 
-/// One strip of [`gemm_in_place`]: `dst (+)= lhs · rhs` for `rhs` of at most
-/// `NR` columns, in tiles of `MV` registers by `NR` columns.
+/// One strip of [`gemm_in_place`], for `rhs` of at most `NR` columns, in tiles of `MV` registers by `NR` columns.
 ///
 /// # Safety
 ///
@@ -260,21 +323,33 @@ unsafe fn strip_in_place<V: SimdVector + Float, const MV: usize, const NR: usize
     let (m, cols, k) = (dst.rows, dst.cols, lhs.cols);
     let b = InPlaceRhs::<_, NR>::new(rhs);
     for (ir, rows) in blocks(m, MV * V::LANES) {
-        let a = InPlaceLhs::new(lhs.block(ir, 0, rows, k));
+        let lhs = lhs.block(ir, 0, rows, k);
         // SAFETY: the caller guarantees the ISA; the tile's corner and
         // `rows × cols` extent are inside `dst`, whose row stride is 1.
         unsafe {
-            let tile = microkernel::<V, MV, NR>(k, a, b);
-            store_tile::<V, MV, NR>(tile, dst.ptr(ir, 0), dst.cs, rows, cols, accum);
+            let corner = dst.ptr(ir, 0);
+            if rows == MV * V::LANES {
+                let a = InPlaceLhs::<_, true>::new(lhs);
+                let tile = microkernel::<V, MV, NR>(k, a, b);
+                store_columns(tile, corner, dst.cs, rows, cols, accum);
+            } else {
+                let a = InPlaceLhs::<_, false>::new(lhs);
+                let tile = microkernel::<V, MV, NR>(k, a, b);
+                store_columns(tile, corner, dst.cs, rows, cols, accum);
+            }
         }
     }
 }
 
-/// A matrix–vector product, `n = 1`: `dst += lhs(·, p) · rhs(p)` for each
-/// `p`, streaming the columns of `lhs` through a slice of `dst` that stays in
-/// L1. Each element is the same chain of multiply-adds as in a tile, from
-/// zero (`Replace`) or from `dst` (`Add`). `m`, `k` are positive, and `lhs`
-/// has a unit row stride.
+/// A matrix–vector product, `n = 1`: `dst += lhs(·, p) · (α · rhs(p))` for
+/// each `p`, streaming the columns of `lhs` through a slice of `dst` that stays in
+/// L1. Each element is a chain of multiply-adds as in a tile, but one that
+/// starts from `β · dst`. `m`, `k` are positive, and `lhs` has a unit row
+/// stride.
+///
+/// # Panics
+///
+/// If `dst` does not have a unit row stride (it may have one row).
 ///
 /// # Safety
 ///
@@ -284,17 +359,24 @@ unsafe fn gemv_column<V: SimdVector + Float>(
     mut dst: MatMut<'_, V::Scalar>,
     lhs: MatRef<'_, V::Scalar>,
     rhs: MatRef<'_, V::Scalar>,
-    accum: Accum,
+    update: Update<V::Scalar>,
 ) where
-    V::Scalar: Default,
+    V::Scalar: Float + MatMulElement,
 {
     let (m, k) = (dst.rows, lhs.cols);
+    assert!(dst.rs == 1 || m == 1, "dst needs a unit row stride");
+    // Multiplied in registers: a broadcast from memory is cheaper than one
+    // from a register.
+    // SAFETY: the caller guarantees the ISA.
+    let alpha = unsafe { V::splat(update.alpha) };
     for (i0, rows) in blocks(m, GEMV_ROWS) {
         // SAFETY: rows `i0 .. i0 + rows` of `dst`'s single column are inside
         // it, at unit stride, and nothing else refers to them.
         let out = unsafe { core::slice::from_raw_parts_mut(dst.ptr(i0, 0), rows) };
-        if let Accum::Replace = accum {
+        if let Accum::Replace = update.accum {
             out.fill(Default::default());
+        } else if let Some(beta) = update.scale {
+            out.iter_mut().for_each(|y| *y = beta * *y);
         }
         // Four columns of `lhs` per pass over `out`, so each element of
         // `out` is loaded and stored once per four multiply-adds; then the
@@ -309,12 +391,12 @@ unsafe fn gemv_column<V: SimdVector + Float>(
                     let mut columns = [(lhs.ptr(i0, p), V::zero()); 4];
                     for (c, (x, s)) in columns.iter_mut().enumerate() {
                         *x = lhs.ptr(i0, p + c);
-                        *s = V::splat(*rhs.ptr(p + c, 0));
+                        *s = V::splat(*rhs.ptr(p + c, 0)) * alpha;
                     }
                     axpy::<V, 4>(out, columns);
                     p += 4;
                 } else {
-                    axpy::<V, 1>(out, [(lhs.ptr(i0, p), V::splat(*rhs.ptr(p, 0)))]);
+                    axpy::<V, 1>(out, [(lhs.ptr(i0, p), V::splat(*rhs.ptr(p, 0)) * alpha)]);
                     p += 1;
                 }
             }
@@ -371,9 +453,9 @@ unsafe fn gemv_row<V: SimdVector + Float>(
     mut dst: MatMut<'_, V::Scalar>,
     lhs: MatRef<'_, V::Scalar>,
     rhs: MatRef<'_, V::Scalar>,
-    accum: Accum,
+    update: Update<V::Scalar>,
 ) where
-    V::Scalar: Float + Default,
+    V::Scalar: Float + MatMulElement,
 {
     let (n, k) = (dst.cols, lhs.cols);
     // SAFETY: the row's `k` elements are contiguous (`cs == 1`) from `(0, 0)`.
@@ -385,9 +467,11 @@ unsafe fn gemv_row<V: SimdVector + Float>(
             // SAFETY: `(0, j0 + j)` is inside `dst`.
             unsafe {
                 let d = dst.ptr(0, j0 + j);
-                *d = match accum {
-                    Accum::Replace => sum,
-                    Accum::Add => *d + sum,
+                let sum = update.alpha * sum;
+                *d = match (update.accum, update.scale) {
+                    (Accum::Replace, _) => sum,
+                    (Accum::Add, None) => *d + sum,
+                    (Accum::Add, Some(beta)) => beta * *d + sum,
                 };
             }
         }

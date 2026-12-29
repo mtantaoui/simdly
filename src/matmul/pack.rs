@@ -22,6 +22,7 @@
 
 use core::mem::MaybeUninit;
 
+use super::MatMulElement;
 use super::driver::blocks;
 use super::view::MatRef;
 use crate::simd::SimdVector;
@@ -81,14 +82,18 @@ pub(super) unsafe fn pack_lhs<V: SimdVector, const MV: usize>(
     }
 }
 
-/// Packs `src` (`kc × cols`, `kc > 0`) into NR-wide micro-panels, at the
+/// Packs `α · src` (`kc × cols`, `kc > 0`) into NR-wide micro-panels, at the
 /// start of `dst`, which must hold at least `cols.next_multiple_of(NR) · kc`
 /// elements; returns the packed panels.
 #[inline(always)]
-pub(super) fn pack_rhs<'a, T: Copy + Default, const NR: usize>(
+pub(super) fn pack_rhs<'a, T, const NR: usize>(
     dst: &'a mut [MaybeUninit<T>],
     src: MatRef<'_, T>,
-) -> &'a [T] {
+    alpha: T,
+) -> &'a [T]
+where
+    T: MatMulElement,
+{
     let kc = src.rows;
     debug_assert!(dst.len() >= src.cols.next_multiple_of(NR) * kc);
     for (j0, width) in blocks(src.cols, NR) {
@@ -122,6 +127,12 @@ pub(super) fn pack_rhs<'a, T: Copy + Default, const NR: usize>(
                         Default::default()
                     });
                 }
+            }
+        }
+        if alpha != T::ONE {
+            for x in panel {
+                // SAFETY: the panel was written just above, padding included.
+                x.write(alpha * unsafe { x.assume_init() });
             }
         }
     }

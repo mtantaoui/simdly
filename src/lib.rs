@@ -25,7 +25,8 @@
 //! [`SliceMath`]. Each function returns a new `Vec` (with the `alloc`
 //! feature, on by default) and has an in-place variant (`_assign` for
 //! arithmetic, `_in_place` for math). Matrix products of row-major matrices
-//! are in [`SliceMatMul`] (with `alloc`). Reductions to one value, such as sums
+//! are in [`SliceMatMul`], and of transposed, strided or scaled ones in
+//! [`matrix`] (both with `alloc`). Reductions to one value, such as sums
 //! and minima, are in [`SliceReduce`].
 //!
 //! ## Functions
@@ -46,9 +47,11 @@
 //! | Special and activation       | `erf` `gelu` `sigmoid` `log_sigmoid` `softplus`                           |
 //! | Reductions                   | `sum` `asum` `dot` `nrm2` `amax` `min` `max` `argmin` `argmax` ([`SliceReduce`]) |
 //! | Matrix product               | `matmul` `matmul_into` `matmul_add_into` ([`SliceMatMul`])                 |
+//! | Matrix product, any layout   | `gemm` `syrk_lower` ([`matrix`])                                           |
 //!
 //! Each function's page in [`SliceMath`] gives its error bound and special
-//! values, as do [`SliceReduce`]'s; [`SliceMatMul`] gives the matrix product's.
+//! values, as do [`SliceReduce`]'s; [`SliceMatMul`] and [`matrix`] give the
+//! matrix products'.
 //!
 //! ## Backends
 //!
@@ -71,13 +74,13 @@
 //! ## Cargo features
 //!
 //! - `std` *(default)* — runtime CPU detection; implies `alloc`.
-//! - `alloc` — `Vec`-returning slice APIs ([`SliceExt`]'s `add`, …) and
-//!   [`SliceMatMul`].
+//! - `alloc` — `Vec`-returning slice APIs ([`SliceExt`]'s `add`, …),
+//!   [`SliceMatMul`] and [`matrix`].
 //! - `rayon` — [`ParSliceMath`], [`ParSliceExt`], [`ParSliceReduce`] and
 //!   [`ParSliceMatMul`]: the math functions, arithmetic, comparisons,
 //!   reductions and matrix products on several threads (`par_sin`, `par_add`,
-//!   `par_sum`, `par_matmul`, …) for long slices and large matrices; implies
-//!   `std`.
+//!   `par_sum`, `par_matmul`, …) for long slices and large matrices, and
+//!   `par_gemm` and `par_syrk_lower` in [`matrix`]; implies `std`.
 //!
 //! Without default features the crate is `no_std`.
 //!
@@ -92,7 +95,8 @@
 )]
 #![cfg_attr(
     not(feature = "alloc"),
-    doc = "[`SliceMatMul`]: https://docs.rs/simdly/latest/simdly/trait.SliceMatMul.html"
+    doc = "[`SliceMatMul`]: https://docs.rs/simdly/latest/simdly/trait.SliceMatMul.html",
+    doc = "[`matrix`]: https://docs.rs/simdly/latest/simdly/matrix/index.html"
 )]
 #![no_std]
 
@@ -110,6 +114,8 @@ mod detect;
 mod math;
 #[cfg(feature = "alloc")]
 mod matmul;
+#[cfg(feature = "alloc")]
+pub mod matrix;
 mod ops;
 mod reduce;
 

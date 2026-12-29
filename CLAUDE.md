@@ -98,7 +98,8 @@ Layers, bottom to top:
 8. **`src/math/par.rs`, `src/ops/par.rs`** — `rayon` feature: `par_` twins
    that chunk by `PARALLEL_CHUNK_SIZE` (a multiple of every register width) so
    results are bit-identical to single-threaded.
-9. **`src/matmul/`** — matrix products (`SliceMatMul`, `ParSliceMatMul`;
+9. **`src/matmul/`** — matrix products (`SliceMatMul`, `ParSliceMatMul`, and
+   the public `matrix` module's `gemm` and `syrk_lower`, `src/matrix.rs`;
    needs `alloc`). One BLIS-style algorithm over `V: SimdVector + Float`;
    each backend only picks `(register, MV, NR)` in the tile table of
    `matmul/mod.rs` (`MR = MV · LANES`). `kernel.rs`: the `MR × NR`
@@ -108,7 +109,10 @@ Layers, bottom to top:
    `detect::caches`, gemm-common's `kernel_params` model), `driver.rs` (the
    loop nest plus shortcuts: in place for small products, `n = 1` and
    `m = 1`). Row-major `C = A·B` is computed as `Cᵀ = Bᵀ·Aᵀ` so the
-   destination is always column-major. `par.rs` cuts `C` into tiles run with
+   destination is column-major whenever possible (`Product`). `update.rs`:
+   α, β and the triangle to write. Keep them out of the microkernel and of the
+   in-place path: anything more there spills its registers and slows every
+   product by 10–30 %. `par.rs` cuts `C` into tiles run with
    `Strategy::Packed`, so `par_` results are bit-identical to serial ones.
    `benches/matmul.rs` compares against faer (pin to a P-core: `taskset`).
 
@@ -117,7 +121,7 @@ without the caller's `#[target_feature]`s; unless LLVM inlines it, every
 intrinsic becomes a call (this once made `acos` 7× slower than scalar). Keep
 drivers and kernels `#[inline(always)]` and pass ops as type parameters.
 
-Public API is `SliceMath` / `SliceExt` / `SliceMatMul` (+ the `Par` twins),
+Public API is `SliceMath` / `SliceExt` / `SliceReduce` / `SliceMatMul` (+ the `Par` twins),
 sealed, implemented for `[f32]` and `[f64]`. Each function has a `Vec`-returning
 form (needs `alloc`) and an in-place form (`_in_place` for math, `_assign` for
 arithmetic).

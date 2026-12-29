@@ -1,10 +1,12 @@
-//! Matrix products of row-major `f32` and `f64` matrices with `SliceMatMul`.
+//! Matrix products of row-major `f32` and `f64` matrices with `SliceMatMul`,
+//! and of transposed and scaled ones with `simdly::matrix`.
 //!
 //! ```sh
 //! cargo run --example matmul
 //! ```
 
 use simdly::SliceMatMul;
+use simdly::matrix::{MatMut, MatRef, gemm, syrk_lower};
 
 fn main() {
     println!("backend: {}\n", simdly::backend());
@@ -26,4 +28,15 @@ fn main() {
     let m = [2.0_f64, 0.0, 0.0, 3.0];
     let v = [1.0_f64, 1.0];
     println!("M · v        = {:?}", m.matmul(&v, 2, 2, 1)); // [2, 3]
+
+    // C = α · Aᵀ · B + β · C, on views: nothing is copied to transpose.
+    let a = MatRef::row_major(&a, 2, 3);
+    let mut c = [100.0_f32; 9];
+    gemm(2.0, a.t(), a, 1.0, MatMut::row_major(&mut c, 3, 3));
+    println!("C + 2·Aᵀ·A   = {c:?}");
+
+    // The same product is symmetric: its lower triangle is enough.
+    let mut c = [100.0_f32; 9];
+    syrk_lower(2.0, a, 1.0, MatMut::row_major(&mut c, 3, 3));
+    println!("lower only   = {c:?}");
 }

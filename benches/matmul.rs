@@ -1,7 +1,9 @@
 //! `SliceMatMul::matmul_into` against faer's `matmul`, single-threaded
 //! (`Par::Seq`), on the same row-major data, into an existing output; with
 //! `--features rayon`, also `ParSliceMatMul::par_matmul_into` against
-//! `Par::rayon(0)` (group `parallel`).
+//! `Par::rayon(0)` (group `parallel`). Group `matrix`: `gemm` with transposed
+//! operands, `α` and `β`, and `syrk_lower`, against faer's `matmul` and its
+//! triangular `matmul`.
 //!
 //! Throughput is `2·m·n·k` "elements": criterion's elements per second are
 //! floating-point operations per second.
@@ -17,8 +19,10 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use faer::linalg::matmul::matmul;
+use faer::linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul};
 use faer::{Accum, MatMut, MatRef, Par};
 use simdly::SliceMatMul;
+use simdly::matrix::{self, MatElement};
 
 /// Square products, `n × n · n × n`.
 const SQUARE: &[usize] = &[
@@ -36,7 +40,7 @@ const SHAPES: &[(usize, usize, usize)] = &[
     (1, 2048, 2048),
 ];
 
-trait Float: faer::traits::ComplexField + Copy + Send + Sync + 'static
+trait Float: faer::traits::ComplexField + MatElement
 where
     [Self]: SliceMatMul<Self>,
 {
@@ -120,6 +124,92 @@ fn shapes(c: &mut Criterion) {
     }
 }
 
+/// `C = 0.5 · op(A) · op(B) + C` for `n × n` matrices, `op` a transpose or
+/// not, and `C = 0.5 · Aᵀ · A + C` on the lower triangle. The throughput of
+/// `syrk_lower` counts the operations of the triangle only.
+fn matrix_functions(c: &mut Criterion) {
+    fn bench<T: Float>(c: &mut Criterion, n: usize)
+    where
+        [T]: SliceMatMul<T>,
+    {
+        let half = T::from_f64(0.5);
+        let one = T::from_f64(1.0);
+        let a = input::<T>(n * n, 1);
+        let b = input::<T>(n * n, 2);
+        let mut out = vec![T::from_f64(0.0); n * n];
+        let mut group = c.benchmark_group("matrix");
+        group.throughput(Throughput::Elements(2 * (n * n * n) as u64));
+        for (name, ta, tb) in [
+            ("gemm", false, false),
+            ("gemm-at", true, false),
+            ("gemm-bt", false, true),
+        ] {
+            group.bench_function(
+                BenchmarkId::new(format!("{name}-simdly/{}", T::NAME), n),
+                |bench| {
+                    bench.iter(|| {
+                        let a = matrix::MatRef::row_major(black_box(&a[..]), n, n);
+                        let b = matrix::MatRef::row_major(black_box(&b[..]), n, n);
+                        let (a, b) = (if ta { a.t() } else { a }, if tb { b.t() } else { b });
+                        let c = matrix::MatMut::row_major(&mut out, n, n);
+                        matrix::gemm(half, a, b, one, c);
+                    })
+                },
+            );
+            group.bench_function(
+                BenchmarkId::new(format!("{name}-faer/{}", T::NAME), n),
+                |bench| {
+                    bench.iter(|| {
+                        let a = MatRef::from_row_major_slice(black_box(&a[..]), n, n);
+                        let b = MatRef::from_row_major_slice(black_box(&b[..]), n, n);
+                        let a = if ta { a.transpose() } else { a };
+                        let b = if tb { b.transpose() } else { b };
+                        let c = MatMut::from_row_major_slice_mut(&mut out, n, n);
+                        matmul(c, Accum::Add, a, b, half, Par::Seq);
+                    })
+                },
+            );
+        }
+        group.throughput(Throughput::Elements((n * n * (n + 1)) as u64));
+        group.bench_function(
+            BenchmarkId::new(format!("syrk-simdly/{}", T::NAME), n),
+            |bench| {
+                bench.iter(|| {
+                    let a = matrix::MatRef::row_major(black_box(&a[..]), n, n);
+                    let c = matrix::MatMut::row_major(&mut out, n, n);
+                    matrix::syrk_lower(half, a, one, c);
+                })
+            },
+        );
+        group.bench_function(
+            BenchmarkId::new(format!("syrk-faer/{}", T::NAME), n),
+            |bench| {
+                bench.iter(|| {
+                    let a = MatRef::from_row_major_slice(black_box(&a[..]), n, n);
+                    let c = MatMut::from_row_major_slice_mut(&mut out, n, n);
+                    triangular_matmul(
+                        c,
+                        BlockStructure::TriangularLower,
+                        Accum::Add,
+                        a.transpose(),
+                        BlockStructure::Rectangular,
+                        a,
+                        BlockStructure::Rectangular,
+                        half,
+                        Par::Seq,
+                    );
+                })
+            },
+        );
+        group.finish();
+    }
+
+    for n in [10, 30, 100, 300, 1000] {
+        bench::<f32>(c, n);
+        bench::<f64>(c, n);
+    }
+}
+
 /// Square products on every thread: rayon's global pool for both.
 #[cfg(feature = "rayon")]
 fn parallel(c: &mut Criterion) {
@@ -176,6 +266,6 @@ criterion_group! {
     config = Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2));
-    targets = square, shapes, parallel
+    targets = square, shapes, matrix_functions, parallel
 }
 criterion_main!(benches);

@@ -19,7 +19,7 @@
 //! multiply-adds in the same order, so the results are the same, bit for
 //! bit.
 
-use super::Accum;
+use super::update::{Accum, Part};
 use super::view::MatRef;
 use crate::math::Float;
 use crate::simd::SimdVector;
@@ -72,14 +72,17 @@ impl<T: Copy, const NR: usize> Rhs<T> for PackedRhs<T, NR> {
 
 /// `rows ≤ MR` rows of the left operand, read in place: unit row stride,
 /// columns `cs` apart. Rows past `rows` read as zeros.
+///
+/// `FULL` promises `rows = MR`: a kernel of its own for full tiles has no
+/// branch on `rows` in its loop, and one register more.
 #[derive(Clone, Copy)]
-pub(super) struct InPlaceLhs<T> {
+pub(super) struct InPlaceLhs<T, const FULL: bool> {
     ptr: *const T,
     rows: usize,
     cs: usize,
 }
 
-impl<T> InPlaceLhs<T> {
+impl<T, const FULL: bool> InPlaceLhs<T, FULL> {
     /// # Panics
     ///
     /// If `m` does not have a unit row stride (it may have one row).
@@ -103,18 +106,19 @@ impl<T> InPlaceLhs<T> {
     }
 }
 
-impl<V: SimdVector, const MV: usize> Lhs<V, MV> for InPlaceLhs<V::Scalar> {
+impl<V: SimdVector, const MV: usize, const FULL: bool> Lhs<V, MV> for InPlaceLhs<V::Scalar, FULL> {
     #[inline(always)]
     unsafe fn column(self, p: usize) -> [V; MV] {
+        debug_assert!(!FULL || self.rows == MV * V::LANES);
         let column = self.ptr.wrapping_add(p * self.cs);
         // SAFETY: the caller guarantees the ISA.
         let mut x = [unsafe { V::zero() }; MV];
         for (v, x) in x.iter_mut().enumerate() {
             let row = v * V::LANES;
-            // SAFETY: only rows below `rows` are read, and they are inside
-            // the operand (unit row stride).
+            // SAFETY: only rows below `rows` are read (all `MR` if `FULL`),
+            // and they are inside the operand (unit row stride).
             unsafe {
-                if row + V::LANES <= self.rows {
+                if FULL || row + V::LANES <= self.rows {
                     *x = V::load(column.add(row));
                 } else if row < self.rows {
                     *x = V::load_partial(column.add(row), self.rows - row);
@@ -196,7 +200,7 @@ where
 /// `rows ≤ MV · LANES`, `cols ≤ NR`, and `dst` must be valid for reads and
 /// writes of `rows` elements at each of `cols` columns.
 #[inline(always)]
-pub(super) unsafe fn store_tile<V: SimdVector + Float, const MV: usize, const NR: usize>(
+pub(super) unsafe fn store_columns<V: SimdVector + Float, const MV: usize, const NR: usize>(
     tile: [[V; MV]; NR],
     dst: *mut V::Scalar,
     cs: usize,
@@ -226,6 +230,51 @@ pub(super) unsafe fn store_tile<V: SimdVector + Float, const MV: usize, const NR
                         Accum::Add => (V::load_partial(ptr, left) + x).store_partial(ptr, left),
                     }
                 }
+            }
+        }
+    }
+}
+
+/// [`store_columns`] for any row stride `rs`, on the elements that `part`,
+/// relative to `dst`, keeps.
+///
+/// # Safety
+///
+/// As for [`store_columns`], for rows `rs` apart.
+#[inline(always)]
+pub(super) unsafe fn store_part<V: SimdVector + Float, const MV: usize, const NR: usize>(
+    tile: [[V; MV]; NR],
+    dst: *mut V::Scalar,
+    (rs, cs): (usize, usize),
+    (rows, cols): (usize, usize),
+    accum: Accum,
+    part: Part,
+) {
+    for (j, &column) in tile.iter().enumerate().take(cols) {
+        let kept = part.rows_of(j, rows);
+        if kept.is_empty() {
+            continue;
+        }
+        // SAFETY: column `j` is inside `dst`, and `kept` inside `0..rows`;
+        // `copy` holds `MR ≥ rows` scalars.
+        unsafe {
+            let dst = dst.add(j * cs);
+            if rs == 1 && kept.start == 0 {
+                store_columns([column], dst, cs, kept.end, 1, accum);
+                continue;
+            }
+            // Update a contiguous copy of the elements, so that they get the
+            // same operation.
+            let mut copy = [V::zero(); MV];
+            let copy = copy.as_mut_ptr().cast::<V::Scalar>();
+            if let Accum::Add = accum {
+                for i in kept.clone() {
+                    *copy.add(i) = *dst.add(i * rs);
+                }
+            }
+            store_columns([column], copy, 0, rows, 1, accum);
+            for i in kept {
+                *dst.add(i * rs) = *copy.add(i);
             }
         }
     }

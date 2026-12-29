@@ -22,8 +22,9 @@ use core::mem::MaybeUninit;
 
 use super::blocking::Blocking;
 use super::driver::{AlignedBuf, blocks};
+use super::update::{Cover, Part, Update};
 use super::view::{MatMut, MatRef};
-use super::{Accum, MatMulElement, Strategy, check_shapes, row_major};
+use super::{MatMulElement, Product, Strategy, row_major};
 
 /// The matrix products of [`SliceMatMul`](crate::SliceMatMul) on several
 /// threads, for `[f32]` and `[f64]` (with the `rayon` feature).
@@ -62,65 +63,70 @@ pub trait ParSliceMatMul<T>: crate::ops::sealed::Sealed {
 /// costs more than it saves.
 pub const PARALLEL_MATMUL_THRESHOLD: usize = 128 * 128 * 128;
 
-/// Tile sides of a matrix–vector product are multiples of this many
-/// elements, a multiple of every kernel's `MR` and `NR`.
+/// The tiles of a matrix–vector product are multiples of this many elements
+/// long, a multiple of every register's width.
 const TILE_MULTIPLE: usize = 96;
 
 /// Tasks per thread: enough for rayon to balance unequal cores.
 const TASKS_PER_THREAD: usize = 4;
 
-/// The row-major product `out = a · b` (or `out += a · b`) on several
-/// threads.
-fn par_row_major<T>(a: &[T], b: &[T], out: &mut [T], m: usize, k: usize, n: usize, accum: Accum)
-where
-    T: MatMulElement + Send + Sync,
-{
-    check_shapes(a.len(), b.len(), out.len(), m, k, n);
-    let threads = rayon::current_num_threads();
-    if threads == 1 || m.saturating_mul(k).saturating_mul(n) <= PARALLEL_MATMUL_THRESHOLD {
-        return row_major(a, b, out, m, k, n, accum);
+impl<T: MatMulElement> Product<'_, T> {
+    /// Runs it on several threads if it is large enough.
+    pub(crate) fn par_run(self) {
+        let (m, n, k) = (self.dst.rows, self.dst.cols, self.lhs.cols);
+        let work = m.saturating_mul(k).saturating_mul(n);
+        let work = match self.update.part {
+            Part::All => work,
+            Part::Lower(_) | Part::Upper(_) => work / 2,
+        };
+        let threads = rayon::current_num_threads();
+        if threads == 1 || work <= PARALLEL_MATMUL_THRESHOLD {
+            return self.run();
+        }
+        let tasks = threads * TASKS_PER_THREAD;
+        match self.strategy {
+            Strategy::Row | Strategy::Column => {
+                let tile = (m.max(n).div_ceil(tasks)).next_multiple_of(TILE_MULTIPLE);
+                par_vector(self, tile);
+            }
+            Strategy::Packed(blocking) => {
+                let (mr, nr) = T::tile();
+                let blocking =
+                    blocking.unwrap_or_else(|| Blocking::new(m, n, k, mr, nr, size_of::<T>()));
+                par_packed(self.dst, self.lhs, self.rhs, self.update, blocking, tasks);
+            }
+        }
     }
-    let tasks = threads * TASKS_PER_THREAD;
-    if m == 1 || n == 1 {
-        let tile = tile_shape(m, n, tasks);
-        return par_tiles(a, b, out, (m, k, n), accum, tile);
-    }
-    // As in `row_major`: `outᵀ = bᵀ · aᵀ`, `n × m`, column-major.
-    let (a, b) = (MatRef::row_major(a, m, k), MatRef::row_major(b, k, n));
-    let out = MatMut::row_major(out, m, n);
-    let (mr, nr) = T::tile();
-    let blocking = Blocking::new(n, m, k, mr, nr, size_of::<T>());
-    par_packed(out.t(), b.t(), a.t(), accum, blocking, tasks);
 }
 
-/// The packed loop nest on several threads (see the module docs): `dst =
-/// lhs · rhs` or `dst += lhs · rhs`, `dst` with a unit row stride, in about
+/// The packed loop nest on several threads (see the module docs), in about
 /// `tasks` tasks per pass over `k`.
 fn par_packed<T>(
     mut dst: MatMut<'_, T>,
     lhs: MatRef<'_, T>,
     rhs: MatRef<'_, T>,
-    accum: Accum,
+    update: Update<T>,
     Blocking { mc, kc, nc }: Blocking,
     tasks: usize,
 ) where
-    T: MatMulElement + Send + Sync,
+    T: MatMulElement,
 {
     let (m, n, k) = (dst.rows, dst.cols, lhs.cols);
     if m == 0 || n == 0 || k == 0 {
         // Nothing to pack: the single-threaded code handles it.
-        return T::gemm(dst, lhs, rhs, accum, Strategy::Packed(None));
+        return T::gemm(dst, lhs, rhs, update, Strategy::Packed(None));
     }
     let (_, nr) = T::tile();
     let mut rhs_pack = AlignedBuf::<T>::new(nc.min(n).next_multiple_of(nr) * kc.min(k));
 
     for (jc, nb) in blocks(n, nc) {
         for (pc, kb) in blocks(k, kc) {
-            // The first pass writes or adds to `dst`; the later ones add.
-            let accum = if pc == 0 { accum } else { Accum::Add };
+            // The first pass applies `β`; the later ones add.
+            let update = if pc == 0 { update } else { update.then_add() };
             let packed = pack_shared(
                 rhs_pack.as_mut_slice(),
                 rhs.block(pc, jc, kb, nb),
+                update.alpha,
                 nr,
                 tasks,
             );
@@ -138,30 +144,34 @@ fn par_packed<T>(
                 for (i0, rows) in blocks(m, mc) {
                     let (tile, below) = strip.split_at_row(rows);
                     strip = below;
-                    work.push((i0, j0, tile));
+                    let update = update.at(i0, jc + j0);
+                    if update.part.cover(rows, cols) != Cover::None {
+                        work.push((i0, j0, tile, update));
+                    }
                 }
             }
-            work.into_par_iter().for_each(|(i0, j0, tile)| {
+            work.into_par_iter().for_each(|(i0, j0, tile, update)| {
                 let (rows, cols) = (tile.rows, tile.cols);
                 // Panels `j0 / NR ..` of the packed block (`j0` is a multiple
                 // of `NR`).
                 let panels = &packed[j0 * kb..(j0 + cols.next_multiple_of(nr)) * kb];
-                T::multiply_packed(tile, lhs.block(i0, pc, rows, kb), panels, accum, mc);
+                T::multiply_packed(tile, lhs.block(i0, pc, rows, kb), panels, update, mc);
             });
         }
     }
 }
 
-/// Packs the `kb × nb` block `src` into `NR`-wide panels at the start of
+/// Packs `α ·` the `kb × nb` block `src` into `NR`-wide panels at the start of
 /// `dst`, the panels split among about `tasks` rayon tasks; returns them.
 fn pack_shared<'a, T>(
     dst: &'a mut [MaybeUninit<T>],
     src: MatRef<'_, T>,
+    alpha: T,
     nr: usize,
     tasks: usize,
 ) -> &'a [T]
 where
-    T: MatMulElement + Send + Sync,
+    T: MatMulElement,
 {
     let (kb, nb) = (src.rows, src.cols);
     let len = nb.next_multiple_of(nr) * kb;
@@ -171,7 +181,7 @@ where
         .enumerate()
         .for_each(|(t, chunk)| {
             let j0 = t * width;
-            T::pack_rhs(chunk, src.block(0, j0, kb, width.min(nb - j0)));
+            T::pack_rhs(chunk, src.block(0, j0, kb, width.min(nb - j0)), alpha);
         });
     // SAFETY: the chunks cover the `len` elements, and each `pack_rhs`
     // wrote all of its chunk: the panels of `width.min(nb − j0)` columns,
@@ -180,70 +190,36 @@ where
     unsafe { &*(core::ptr::from_ref(&dst[..len]) as *const [T]) }
 }
 
-/// Tile sides for about `tiles` tiles of an `m × n` result.
-///
-/// Each tile packs its own blocks of both operands, so `R × C` tiles pack
-/// `B` `R` times and `A` `C` times: `R·k·n + C·m·k` elements. For a given
-/// number of tiles that is least with square tiles, of side `√(m·n/tiles)`.
-/// A side longer than the result is a single row (or column) of tiles.
-fn tile_shape(m: usize, n: usize, tiles: usize) -> (usize, usize) {
-    let round = |len: usize| {
-        let len = (len + TILE_MULTIPLE / 2) / TILE_MULTIPLE * TILE_MULTIPLE;
-        len.max(TILE_MULTIPLE)
-    };
-    let tiles = tiles.max(1);
-    let side = round((m.saturating_mul(n) / tiles).isqrt());
-    let (rows, cols) = if side >= m {
-        (m, round(n.div_ceil(tiles)))
-    } else if side >= n {
-        (round(m.div_ceil(tiles)), n)
-    } else {
-        (side, side)
-    };
-    (rows.clamp(1, m.max(1)), cols.clamp(1, n.max(1)))
-}
-
-/// The product, as tiles of `tile_rows × tile_cols` elements of `out`, one
-/// rayon task each, which runs the single-threaded code: for matrix–vector
-/// products, which do not pack.
-fn par_tiles<T>(
-    a: &[T],
-    b: &[T],
-    out: &mut [T],
-    (m, k, n): (usize, usize, usize),
-    accum: Accum,
-    (tile_rows, tile_cols): (usize, usize),
-) where
-    T: MatMulElement + Send + Sync,
-{
-    let a = MatRef::row_major(a, m, k);
-    let b = MatRef::row_major(b, k, n);
-    // The single-threaded product uses `Auto`. For a matrix–vector product,
-    // every tile is one too and takes the same shortcut; otherwise a thin
-    // tile must not, as the shortcuts sum in another order.
-    let strategy = if m == 1 || n == 1 {
-        Strategy::Auto
-    } else {
-        Strategy::Packed(None)
-    };
-
+/// A matrix–vector product, which does not pack, as tiles of `tile` elements
+/// of the vector `dst`, one rayon task each. All use the strategy of the whole
+/// product, so each element gets the same operations.
+fn par_vector<T: MatMulElement>(product: Product<'_, T>, tile: usize) {
+    let Product {
+        dst,
+        lhs,
+        rhs,
+        update,
+        strategy,
+    } = product;
+    let k = lhs.cols;
     let mut tiles = Vec::new();
-    let mut rest = MatMut::row_major(out, m, n);
-    for (i0, rows) in blocks(m, tile_rows) {
-        let (mut row, below) = rest.split_at_row(rows);
-        rest = below;
-        for (j0, cols) in blocks(n, tile_cols) {
-            let (tile, right) = row.split_at_col(cols);
-            row = right;
-            tiles.push((i0, j0, tile));
+    let mut rest = dst;
+    if let Strategy::Row = strategy {
+        for (j0, cols) in blocks(rest.cols, tile) {
+            let (left, right) = rest.split_at_col(cols);
+            rest = right;
+            tiles.push((left, lhs, rhs.block(0, j0, k, cols)));
+        }
+    } else {
+        for (i0, rows) in blocks(rest.rows, tile) {
+            let (top, below) = rest.split_at_row(rows);
+            rest = below;
+            tiles.push((top, lhs.block(i0, 0, rows, k), rhs));
         }
     }
-    tiles.into_par_iter().for_each(|(i0, j0, tile)| {
-        let (rows, cols) = (tile.rows, tile.cols);
-        let a = a.block(i0, 0, rows, k);
-        let b = b.block(0, j0, k, cols);
-        T::gemm(tile.t(), b.t(), a.t(), accum, strategy);
-    });
+    tiles
+        .into_par_iter()
+        .for_each(|(dst, lhs, rhs)| T::gemm(dst, lhs, rhs, update, strategy));
 }
 
 macro_rules! par_matmul {
@@ -252,16 +228,20 @@ macro_rules! par_matmul {
             impl ParSliceMatMul<$T> for [$T] {
                 fn par_matmul(&self, rhs: &[$T], m: usize, k: usize, n: usize) -> Vec<$T> {
                     let mut out = vec![0.0; m.checked_mul(n).expect("matrix size overflows usize")];
-                    par_row_major(self, rhs, &mut out, m, k, n, Accum::Replace);
+                    self.par_matmul_into(rhs, &mut out, m, k, n);
                     out
                 }
 
                 fn par_matmul_into(&self, rhs: &[$T], out: &mut [$T], m: usize, k: usize, n: usize) {
-                    par_row_major(self, rhs, out, m, k, n, Accum::Replace);
+                    if let Some(product) = row_major(self, rhs, 0.0, out, (m, k, n)) {
+                        product.par_run();
+                    }
                 }
 
                 fn par_matmul_add_into(&self, rhs: &[$T], out: &mut [$T], m: usize, k: usize, n: usize) {
-                    par_row_major(self, rhs, out, m, k, n, Accum::Add);
+                    if let Some(product) = row_major(self, rhs, 1.0, out, (m, k, n)) {
+                        product.par_run();
+                    }
                 }
             }
         )*
@@ -288,33 +268,49 @@ mod tests {
             .collect()
     }
 
-    /// Small tiles on small products: every tile shape, thin ones
-    /// included, gives the single-threaded results bit for bit.
+    /// Small tiles of matrix–vector products give the single-threaded results
+    /// bit for bit, both ways round.
     fn tiles_match_serial<T>(convert: fn(f64) -> T)
     where
-        T: MatMulElement + Send + Sync + crate::testing::TestFloat,
-        [T]: SliceMatMul<T>,
+        T: MatMulElement + crate::testing::TestFloat,
     {
         let mut seed = 1;
-        for (m, k, n) in [
-            (1, 37, 50),
-            (50, 37, 1),
-            (23, 600, 41),
-            (97, 70, 61),
-            (40, 9, 130),
-        ] {
-            for tile in [(1, 1), (5, 7), (96, 96), (16, 1)] {
-                seed += 1;
-                let a: Vec<T> = random(m * k, seed).into_iter().map(convert).collect();
-                let b: Vec<T> = random(k * n, !seed).into_iter().map(convert).collect();
-                let c0: Vec<T> = random(m * n, seed ^ 7).into_iter().map(convert).collect();
-                for accum in [Accum::Replace, Accum::Add] {
-                    let mut serial = c0.clone();
-                    let mut parallel = c0.clone();
-                    row_major(&a, &b, &mut serial, m, k, n, accum);
-                    par_tiles(&a, &b, &mut parallel, (m, k, n), accum, tile);
-                    let what = std::format!("{m}×{k}×{n} tiles {tile:?} {accum:?}");
-                    assert_same(&parallel, &serial, &what);
+        for (m, k, n) in [(1, 37, 50), (50, 37, 1), (1, 5, 130), (97, 70, 1)] {
+            for tile in [1, 7, 16, 96] {
+                for (alpha, beta) in [(1.0, 0.0), (1.0, 1.0), (0.3, -0.7)] {
+                    seed += 1;
+                    let a: Vec<T> = random(m * k, seed).into_iter().map(convert).collect();
+                    let b: Vec<T> = random(k * n, !seed).into_iter().map(convert).collect();
+                    let c0: Vec<T> = random(m * n, seed ^ 7).into_iter().map(convert).collect();
+                    // Row-major, then column-major operands.
+                    for column_major in [false, true] {
+                        let view = |x, rows, cols| {
+                            if column_major {
+                                MatRef::col_major(x, rows, cols)
+                            } else {
+                                MatRef::row_major(x, rows, cols)
+                            }
+                        };
+                        let mut results = [c0.clone(), c0.clone()];
+                        for (parallel, c) in [false, true].into_iter().zip(&mut results) {
+                            let product = Product::gemm(
+                                convert(alpha),
+                                view(&a, m, k),
+                                view(&b, k, n),
+                                convert(beta),
+                                MatMut::row_major(c, m, n),
+                            )
+                            .unwrap();
+                            assert!(!matches!(product.strategy, Strategy::Packed(_)));
+                            if parallel {
+                                par_vector(product, tile);
+                            } else {
+                                product.run();
+                            }
+                        }
+                        let what = std::format!("{m}×{k}×{n} tiles {tile} {alpha} {beta}");
+                        assert_same(&results[1], &results[0], &what);
+                    }
                 }
             }
         }
@@ -335,7 +331,7 @@ mod tests {
     /// for bit.
     fn packed_matches_serial<T>(convert: fn(f64) -> T)
     where
-        T: MatMulElement + Send + Sync + crate::testing::TestFloat,
+        T: MatMulElement + crate::testing::TestFloat,
     {
         let blockings = [
             Blocking {
@@ -368,15 +364,27 @@ mod tests {
                     let a: Vec<T> = random(m * k, seed).into_iter().map(convert).collect();
                     let b: Vec<T> = random(k * n, !seed).into_iter().map(convert).collect();
                     let c0: Vec<T> = random(m * n, seed ^ 7).into_iter().map(convert).collect();
-                    for accum in [Accum::Replace, Accum::Add] {
-                        let (av, bv) = (MatRef::row_major(&a, m, k), MatRef::row_major(&b, k, n));
+                    let (av, bv) = (MatRef::row_major(&a, m, k), MatRef::row_major(&b, k, n));
+                    let updates = [
+                        (1.0, 0.0, Part::All),
+                        (1.0, 1.0, Part::Lower(0)),
+                        (0.3, -0.7, Part::Upper(0)),
+                    ];
+                    for (alpha, beta, part) in updates {
+                        let update = Update::new(convert(alpha), convert(beta), part);
                         let mut serial = c0.clone();
                         let dst = MatMut::row_major(&mut serial, m, n).t();
-                        T::gemm(dst, bv.t(), av.t(), accum, Strategy::Packed(Some(blocking)));
+                        T::gemm(
+                            dst,
+                            bv.t(),
+                            av.t(),
+                            update,
+                            Strategy::Packed(Some(blocking)),
+                        );
                         let mut parallel = c0.clone();
                         let dst = MatMut::row_major(&mut parallel, m, n).t();
-                        par_packed(dst, bv.t(), av.t(), accum, blocking, tasks);
-                        let what = std::format!("{m}×{k}×{n} {blocking:?} {tasks} tasks {accum:?}");
+                        par_packed(dst, bv.t(), av.t(), update, blocking, tasks);
+                        let what = std::format!("{m}×{k}×{n} {blocking:?} {tasks} tasks {part:?}");
                         assert_same(&parallel, &serial, &what);
                     }
                 }
@@ -424,18 +432,22 @@ mod tests {
         );
     }
 
+    /// The public functions, above the threshold.
     #[test]
-    fn tiles_are_square_unless_the_result_is_thin() {
-        // 2048² in 88 tiles: sides √(2048²/88) ≈ 218, rounded to 192.
-        assert_eq!(tile_shape(2048, 2048, 88), (192, 192));
-        // Thin results: one row (or column) of tiles.
-        assert_eq!(tile_shape(8, 5000, 64), (8, 96));
-        assert_eq!(tile_shape(5000, 8, 64), (96, 8));
-        assert_eq!(tile_shape(1, 1, 1), (1, 1));
-        for (m, n, tiles) in [(1000, 1000, 64), (300, 20000, 88), (97, 97, 4)] {
-            let (r, c) = tile_shape(m, n, tiles);
-            assert!(r > 0 && c > 0, "{m}×{n}: {r}×{c}");
-        }
+    fn par_gemm_and_syrk_match_serial() {
+        use crate::matrix::{gemm, par_gemm, par_syrk_lower, syrk_lower};
+        let (k, n) = (150, 210);
+        let a = random(k * n, 8);
+        let a = MatRef::col_major(&a, k, n);
+        let c0 = random(n * n, 9);
+        let (mut serial, mut parallel) = (c0.clone(), c0.clone());
+        gemm(0.3, a.t(), a, 1.5, MatMut::row_major(&mut serial, n, n));
+        par_gemm(0.3, a.t(), a, 1.5, MatMut::row_major(&mut parallel, n, n));
+        assert_same(&parallel, &serial, "par_gemm");
+        let (mut serial, mut parallel) = (c0.clone(), c0.clone());
+        syrk_lower(0.3, a, 1.5, MatMut::row_major(&mut serial, n, n));
+        par_syrk_lower(0.3, a, 1.5, MatMut::row_major(&mut parallel, n, n));
+        assert_same(&parallel, &serial, "par_syrk_lower");
     }
 
     #[test]
