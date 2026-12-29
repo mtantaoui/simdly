@@ -1,5 +1,5 @@
-//! Matrix multiplication on row-major `f32` and `f64` slices, through
-//! [`SliceMatMul`].
+//! Matrix multiplication of `f32` and `f64` matrices: row-major slices
+//! through [`SliceMatMul`], strided views through [`crate::matrix`].
 //!
 //! One algorithm, written once over the register type (see `driver`):
 //! operands are packed into cache-sized blocks and an `MR × NR` register
@@ -26,7 +26,8 @@ mod pack;
 pub(crate) mod par;
 #[cfg(test)]
 mod tests;
-mod view;
+mod update;
+pub(crate) mod view;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -34,35 +35,41 @@ use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
 use blocking::Blocking;
+use update::{Part, Update};
 use view::{MatMut, MatRef};
 
 use crate::math::Float;
 use crate::simd::SimdVector;
 
-/// How a product is computed.
+/// How a product `dst = lhs · rhs` is computed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Strategy {
-    /// The fastest way for the shape, including the shortcuts for
-    /// matrix–vector products, whose sums are taken in another order.
-    Auto,
+pub enum Strategy {
+    /// `dst` is one row: a dot product per element, whose partial sums are
+    /// added in another order than the other strategies'. `lhs` and the
+    /// columns of `rhs` must be contiguous.
+    Row,
+    /// `dst` is one column: it is updated by a few columns of `lhs` at a time.
+    /// They and `dst` must be contiguous.
+    Column,
     /// The packed loop nest, with the given block sizes or the default ones
     /// (or, for small products and the same results, its in-place form).
-    /// The tiles of a parallel product use it, so that their results do not
-    /// depend on the tiles' shapes.
-    #[cfg_attr(
-        not(any(feature = "rayon", test)),
-        allow(dead_code, reason = "used by `par_` and the tests")
-    )]
     Packed(Option<Blocking>),
 }
 
-/// Whether the product overwrites the destination or adds to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Accum {
-    /// `dst = a · b`; `dst` is never read.
-    Replace,
-    /// `dst += a · b`.
-    Add,
+impl Strategy {
+    /// The fastest for these operands. The whole product must use one, as the
+    /// results differ between them: a parallel product chooses it before
+    /// cutting `dst`.
+    #[inline(always)]
+    fn new<T>(dst: &MatMut<'_, T>, lhs: MatRef<'_, T>, rhs: MatRef<'_, T>) -> Self {
+        if dst.rows == 1 && lhs.cs == 1 && rhs.rs == 1 {
+            Self::Row
+        } else if dst.cols == 1 && lhs.rs == 1 && (dst.rs == 1 || dst.rows == 1) {
+            Self::Column
+        } else {
+            Self::Packed(None)
+        }
+    }
 }
 
 /// Matrix multiplication of row-major `f32` and `f64` matrices stored in
@@ -141,14 +148,21 @@ fn check_shapes(a: usize, b: usize, out: usize, m: usize, k: usize, n: usize) {
 }
 
 /// An element type with a matrix product: `f32` or `f64`.
-pub(crate) trait MatMulElement: Copy + Default {
-    /// `dst = lhs · rhs` or `dst += lhs · rhs`, on the fastest backend.
-    /// `dst` must have a unit row stride.
+///
+/// `pub` only as the supertrait of [`MatElement`](crate::matrix::MatElement):
+/// the crate does not export it.
+pub trait MatMulElement:
+    Copy + Default + PartialEq + core::ops::Mul<Output = Self> + Send + Sync + 'static
+{
+    const ONE: Self;
+
+    /// `dst = α · lhs · rhs + β · dst` for the `α`, `β` and part of `dst` in
+    /// `update`, on the fastest backend.
     fn gemm(
         dst: MatMut<'_, Self>,
         lhs: MatRef<'_, Self>,
         rhs: MatRef<'_, Self>,
-        accum: Accum,
+        update: Update<Self>,
         strategy: Strategy,
     );
 
@@ -158,7 +172,11 @@ pub(crate) trait MatMulElement: Copy + Default {
 
     /// [`pack::pack_rhs`] with the fastest backend's `NR`.
     #[cfg(feature = "rayon")]
-    fn pack_rhs<'a>(dst: &'a mut [MaybeUninit<Self>], src: MatRef<'_, Self>) -> &'a [Self];
+    fn pack_rhs<'a>(
+        dst: &'a mut [MaybeUninit<Self>],
+        src: MatRef<'_, Self>,
+        alpha: Self,
+    ) -> &'a [Self];
 
     /// [`driver::multiply_packed`] on the fastest backend, `mc` rows of
     /// `lhs` packed at a time.
@@ -167,7 +185,7 @@ pub(crate) trait MatMulElement: Copy + Default {
         dst: MatMut<'_, Self>,
         lhs: MatRef<'_, Self>,
         rhs_pack: &[Self],
-        accum: Accum,
+        update: Update<Self>,
         mc: usize,
     );
 
@@ -179,27 +197,126 @@ pub(crate) trait MatMulElement: Copy + Default {
         dst: MatMut<'_, Self>,
         lhs: MatRef<'_, Self>,
         rhs: MatRef<'_, Self>,
-        accum: Accum,
+        update: Update<Self>,
         strategy: Strategy,
     ) -> bool;
 }
 
-/// The row-major product `out (m × n) = a (m × k) · b (k × n)`, computed as
-/// its transpose `outᵀ = bᵀ · aᵀ` so that the destination is column-major.
-fn row_major<T: MatMulElement>(
-    a: &[T],
-    b: &[T],
-    out: &mut [T],
-    m: usize,
-    k: usize,
-    n: usize,
-    accum: Accum,
-) {
+/// `dst = α · lhs · rhs + β · dst`, ready to run: `dst` is column-major if the
+/// matrices allow it.
+pub(crate) struct Product<'a, T> {
+    dst: MatMut<'a, T>,
+    lhs: MatRef<'a, T>,
+    rhs: MatRef<'a, T>,
+    update: Update<T>,
+    strategy: Strategy,
+}
+
+impl<'a, T: MatMulElement> Product<'a, T> {
+    /// `c = α · a · b + β · c`, computed as `cᵀ = α · bᵀ · aᵀ + β · cᵀ` when `c`
+    /// is row-major. `None` if there is nothing to multiply, once `c` has been
+    /// multiplied by `β`.
+    ///
+    /// # Panics
+    ///
+    /// If the shapes do not match.
+    #[inline(always)]
+    pub(crate) fn gemm(
+        alpha: T,
+        a: MatRef<'a, T>,
+        b: MatRef<'a, T>,
+        beta: T,
+        c: MatMut<'a, T>,
+    ) -> Option<Self> {
+        assert_eq!(a.cols, b.rows, "columns of a and rows of b differ");
+        assert_eq!(a.rows, c.rows, "rows of a and of c differ");
+        assert_eq!(b.cols, c.cols, "columns of b and of c differ");
+        // One row or column of `c` is contiguous both ways round: the
+        // operand that is not a vector then decides, by whether its columns
+        // are (a shortcut applies only one way round; see `Strategy`).
+        let column_major = |x: MatRef<'_, T>| x.rs == 1 && x.cs != 1;
+        let transpose = if c.cols == 1 {
+            !(c.rs == 1 && column_major(a))
+        } else if c.rows == 1 {
+            !column_major(b)
+        } else {
+            c.cs == 1
+        };
+        if transpose {
+            Self::new(alpha, b.t(), a.t(), beta, c.t(), Part::All)
+        } else {
+            Self::new(alpha, a, b, beta, c, Part::All)
+        }
+    }
+
+    /// `c = α · aᵀ · a + β · c` on the lower triangle of `c`, or `None` as for
+    /// [`gemm`](Self::gemm).
+    ///
+    /// # Panics
+    ///
+    /// If the shapes do not match.
+    #[inline(always)]
+    pub(crate) fn syrk_lower(
+        alpha: T,
+        a: MatRef<'a, T>,
+        beta: T,
+        c: MatMut<'a, T>,
+    ) -> Option<Self> {
+        assert_eq!(c.rows, c.cols, "c is not square");
+        assert_eq!(a.cols, c.cols, "columns of a and of c differ");
+        // `aᵀ · a` is its own transpose, but a transposed `c` keeps its upper
+        // triangle.
+        let (c, part) = if c.cs == 1 {
+            (c.t(), Part::Upper(0))
+        } else {
+            (c, Part::Lower(0))
+        };
+        Self::new(alpha, a.t(), a, beta, c, part)
+    }
+
+    #[inline(always)]
+    fn new(
+        alpha: T,
+        lhs: MatRef<'a, T>,
+        rhs: MatRef<'a, T>,
+        beta: T,
+        dst: MatMut<'a, T>,
+        part: Part,
+    ) -> Option<Self> {
+        let update = Update::new(alpha, beta, part);
+        if alpha == T::default() || lhs.cols == 0 {
+            update.without_product(dst);
+            return None;
+        }
+        let strategy = Strategy::new(&dst, lhs, rhs);
+        Some(Self {
+            dst,
+            lhs,
+            rhs,
+            update,
+            strategy,
+        })
+    }
+
+    /// Runs it on the calling thread.
+    #[inline(always)]
+    pub(crate) fn run(self) {
+        T::gemm(self.dst, self.lhs, self.rhs, self.update, self.strategy);
+    }
+}
+
+/// The row-major product `out (m × n) = a (m × k) · b (k × n) + β · out`.
+#[inline(always)]
+fn row_major<'a, T: MatMulElement>(
+    a: &'a [T],
+    b: &'a [T],
+    beta: T,
+    out: &'a mut [T],
+    (m, k, n): (usize, usize, usize),
+) -> Option<Product<'a, T>> {
     check_shapes(a.len(), b.len(), out.len(), m, k, n);
-    let a = MatRef::row_major(a, m, k);
-    let b = MatRef::row_major(b, k, n);
-    let out = MatMut::row_major(out, m, n);
-    T::gemm(out.t(), b.t(), a.t(), accum, Strategy::Auto);
+    let (a, b) = (MatRef::row_major(a, m, k), MatRef::row_major(b, k, n));
+    Product::gemm(T::ONE, a, b, beta, MatMut::row_major(out, m, n))
 }
 
 macro_rules! matmul_element {
@@ -214,21 +331,23 @@ macro_rules! matmul_element {
     )*) => {
         $(
             impl MatMulElement for $T {
+                const ONE: $T = 1.0;
+
                 #[inline]
                 fn gemm(
                     dst: MatMut<'_, $T>,
                     lhs: MatRef<'_, $T>,
                     rhs: MatRef<'_, $T>,
-                    accum: Accum,
+                    update: Update<$T>,
                     strategy: Strategy,
                 ) {
                     dispatch! {
-                        avx512 => x86::avx512_gemm::<x86::$avx512, $avx512_mv, $avx512_nr>(dst, lhs, rhs, accum, strategy),
-                        avx2 => x86::avx2_gemm::<x86::$avx2, $avx2_mv, $avx2_nr>(dst, lhs, rhs, accum, strategy),
-                        sse41 => x86::sse41_gemm::<x86::$sse41, $sse41_mv, $sse41_nr>(dst, lhs, rhs, accum, strategy),
-                        neon => neon::gemm::<neon::$neon, $neon_mv, $neon_nr>(dst, lhs, rhs, accum, strategy),
-                        wasm => wasm::gemm::<wasm::$wasm, $wasm_mv, $wasm_nr>(dst, lhs, rhs, accum, strategy),
-                        scalar => scalar_gemm::<$T, $scalar_mv, $scalar_nr>(dst, lhs, rhs, accum, strategy),
+                        avx512 => x86::avx512_gemm::<x86::$avx512, $avx512_mv, $avx512_nr>(dst, lhs, rhs, update, strategy),
+                        avx2 => x86::avx2_gemm::<x86::$avx2, $avx2_mv, $avx2_nr>(dst, lhs, rhs, update, strategy),
+                        sse41 => x86::sse41_gemm::<x86::$sse41, $sse41_mv, $sse41_nr>(dst, lhs, rhs, update, strategy),
+                        neon => neon::gemm::<neon::$neon, $neon_mv, $neon_nr>(dst, lhs, rhs, update, strategy),
+                        wasm => wasm::gemm::<wasm::$wasm, $wasm_mv, $wasm_nr>(dst, lhs, rhs, update, strategy),
+                        scalar => scalar_gemm::<$T, $scalar_mv, $scalar_nr>(dst, lhs, rhs, update, strategy),
                     }
                 }
 
@@ -248,14 +367,18 @@ macro_rules! matmul_element {
 
                 #[cfg(feature = "rayon")]
                 #[inline]
-                fn pack_rhs<'a>(dst: &'a mut [MaybeUninit<$T>], src: MatRef<'_, $T>) -> &'a [$T] {
+                fn pack_rhs<'a>(
+                    dst: &'a mut [MaybeUninit<$T>],
+                    src: MatRef<'_, $T>,
+                    alpha: $T,
+                ) -> &'a [$T] {
                     dispatch! {
-                        avx512 => pack::pack_rhs::<$T, $avx512_nr>(dst, src),
-                        avx2 => pack::pack_rhs::<$T, $avx2_nr>(dst, src),
-                        sse41 => pack::pack_rhs::<$T, $sse41_nr>(dst, src),
-                        neon => pack::pack_rhs::<$T, $neon_nr>(dst, src),
-                        wasm => pack::pack_rhs::<$T, $wasm_nr>(dst, src),
-                        scalar => pack::pack_rhs::<$T, $scalar_nr>(dst, src),
+                        avx512 => pack::pack_rhs::<$T, $avx512_nr>(dst, src, alpha),
+                        avx2 => pack::pack_rhs::<$T, $avx2_nr>(dst, src, alpha),
+                        sse41 => pack::pack_rhs::<$T, $sse41_nr>(dst, src, alpha),
+                        neon => pack::pack_rhs::<$T, $neon_nr>(dst, src, alpha),
+                        wasm => pack::pack_rhs::<$T, $wasm_nr>(dst, src, alpha),
+                        scalar => pack::pack_rhs::<$T, $scalar_nr>(dst, src, alpha),
                     }
                 }
 
@@ -265,16 +388,16 @@ macro_rules! matmul_element {
                     dst: MatMut<'_, $T>,
                     lhs: MatRef<'_, $T>,
                     rhs_pack: &[$T],
-                    accum: Accum,
+                    update: Update<$T>,
                     mc: usize,
                 ) {
                     dispatch! {
-                        avx512 => x86::avx512_multiply::<x86::$avx512, $avx512_mv, $avx512_nr>(dst, lhs, rhs_pack, accum, mc),
-                        avx2 => x86::avx2_multiply::<x86::$avx2, $avx2_mv, $avx2_nr>(dst, lhs, rhs_pack, accum, mc),
-                        sse41 => x86::sse41_multiply::<x86::$sse41, $sse41_mv, $sse41_nr>(dst, lhs, rhs_pack, accum, mc),
-                        neon => neon::multiply::<neon::$neon, $neon_mv, $neon_nr>(dst, lhs, rhs_pack, accum, mc),
-                        wasm => wasm::multiply::<wasm::$wasm, $wasm_mv, $wasm_nr>(dst, lhs, rhs_pack, accum, mc),
-                        scalar => scalar_multiply::<$T, $scalar_mv, $scalar_nr>(dst, lhs, rhs_pack, accum, mc),
+                        avx512 => x86::avx512_multiply::<x86::$avx512, $avx512_mv, $avx512_nr>(dst, lhs, rhs_pack, update, mc),
+                        avx2 => x86::avx2_multiply::<x86::$avx2, $avx2_mv, $avx2_nr>(dst, lhs, rhs_pack, update, mc),
+                        sse41 => x86::sse41_multiply::<x86::$sse41, $sse41_mv, $sse41_nr>(dst, lhs, rhs_pack, update, mc),
+                        neon => neon::multiply::<neon::$neon, $neon_mv, $neon_nr>(dst, lhs, rhs_pack, update, mc),
+                        wasm => wasm::multiply::<wasm::$wasm, $wasm_mv, $wasm_nr>(dst, lhs, rhs_pack, update, mc),
+                        scalar => scalar_multiply::<$T, $scalar_mv, $scalar_nr>(dst, lhs, rhs_pack, update, mc),
                     }
                 }
 
@@ -284,7 +407,7 @@ macro_rules! matmul_element {
                     dst: MatMut<'_, $T>,
                     lhs: MatRef<'_, $T>,
                     rhs: MatRef<'_, $T>,
-                    accum: Accum,
+                    update: Update<$T>,
                     strategy: Strategy,
                 ) -> bool {
                     use crate::Backend;
@@ -293,30 +416,30 @@ macro_rules! matmul_element {
                     }
                     match backend {
                         Backend::Scalar => {
-                            scalar_gemm::<$T, $scalar_mv, $scalar_nr>(dst, lhs, rhs, accum, strategy);
+                            scalar_gemm::<$T, $scalar_mv, $scalar_nr>(dst, lhs, rhs, update, strategy);
                             true
                         }
                         Backend::Avx512 => cfg_x86!(if {
                             // SAFETY: AVX-512F was just detected.
-                            unsafe { x86::avx512_gemm::<x86::$avx512, $avx512_mv, $avx512_nr>(dst, lhs, rhs, accum, strategy) };
+                            unsafe { x86::avx512_gemm::<x86::$avx512, $avx512_mv, $avx512_nr>(dst, lhs, rhs, update, strategy) };
                             true
                         } else { false }),
                         Backend::Avx2 => cfg_x86!(if {
                             // SAFETY: AVX2 and FMA were just detected.
-                            unsafe { x86::avx2_gemm::<x86::$avx2, $avx2_mv, $avx2_nr>(dst, lhs, rhs, accum, strategy) };
+                            unsafe { x86::avx2_gemm::<x86::$avx2, $avx2_mv, $avx2_nr>(dst, lhs, rhs, update, strategy) };
                             true
                         } else { false }),
                         Backend::Sse41 => cfg_x86!(if {
                             // SAFETY: SSE4.1 was just detected.
-                            unsafe { x86::sse41_gemm::<x86::$sse41, $sse41_mv, $sse41_nr>(dst, lhs, rhs, accum, strategy) };
+                            unsafe { x86::sse41_gemm::<x86::$sse41, $sse41_mv, $sse41_nr>(dst, lhs, rhs, update, strategy) };
                             true
                         } else { false }),
                         Backend::Neon => cfg_neon!(if {
-                            neon::gemm::<neon::$neon, $neon_mv, $neon_nr>(dst, lhs, rhs, accum, strategy);
+                            neon::gemm::<neon::$neon, $neon_mv, $neon_nr>(dst, lhs, rhs, update, strategy);
                             true
                         } else { false }),
                         Backend::Wasm => cfg_wasm!(if {
-                            wasm::gemm::<wasm::$wasm, $wasm_mv, $wasm_nr>(dst, lhs, rhs, accum, strategy);
+                            wasm::gemm::<wasm::$wasm, $wasm_mv, $wasm_nr>(dst, lhs, rhs, update, strategy);
                             true
                         } else { false }),
                     }
@@ -326,18 +449,22 @@ macro_rules! matmul_element {
             impl SliceMatMul<$T> for [$T] {
                 fn matmul(&self, rhs: &[$T], m: usize, k: usize, n: usize) -> Vec<$T> {
                     // Zeroed memory is cheap (the allocator gets it from
-                    // the OS), and `Replace` overwrites it anyway.
+                    // the OS), and the product overwrites it anyway.
                     let mut out = vec![0.0; m.checked_mul(n).expect("matrix size overflows usize")];
-                    row_major(self, rhs, &mut out, m, k, n, Accum::Replace);
+                    self.matmul_into(rhs, &mut out, m, k, n);
                     out
                 }
 
                 fn matmul_into(&self, rhs: &[$T], out: &mut [$T], m: usize, k: usize, n: usize) {
-                    row_major(self, rhs, out, m, k, n, Accum::Replace);
+                    if let Some(product) = row_major(self, rhs, 0.0, out, (m, k, n)) {
+                        product.run();
+                    }
                 }
 
                 fn matmul_add_into(&self, rhs: &[$T], out: &mut [$T], m: usize, k: usize, n: usize) {
-                    row_major(self, rhs, out, m, k, n, Accum::Add);
+                    if let Some(product) = row_major(self, rhs, 1.0, out, (m, k, n)) {
+                        product.run();
+                    }
                 }
             }
         )*
@@ -374,16 +501,16 @@ macro_rules! backend_fns {
             dst: MatMut<'_, V::Scalar>,
             lhs: MatRef<'_, V::Scalar>,
             rhs: MatRef<'_, V::Scalar>,
-            accum: Accum,
+            update: Update<V::Scalar>,
             strategy: Strategy,
         ) where
             V: SimdVector + Float,
-            V::Scalar: Float + Default,
+            V::Scalar: Float + MatMulElement,
         {
             // SAFETY: the attributes enable `V`'s ISA here (or the target
             // always has it), and callers only reach this function once the
             // CPU is known to support it.
-            unsafe { driver::gemm::<V, MV, NR>(dst, lhs, rhs, accum, strategy) }
+            unsafe { driver::gemm::<V, MV, NR>(dst, lhs, rhs, update, strategy) }
         }
 
         #[cfg(feature = "rayon")]
@@ -392,11 +519,11 @@ macro_rules! backend_fns {
             dst: MatMut<'_, V::Scalar>,
             lhs: MatRef<'_, V::Scalar>,
             rhs_pack: &[V::Scalar],
-            accum: Accum,
+            update: Update<V::Scalar>,
             mc: usize,
         ) where
             V: SimdVector + Float,
-            V::Scalar: Float + Default,
+            V::Scalar: Float + MatMulElement,
         {
             let mr = MV * V::LANES;
             let mut lhs_pack =
@@ -407,7 +534,7 @@ macro_rules! backend_fns {
                     dst,
                     lhs,
                     rhs_pack,
-                    accum,
+                    update,
                     mc,
                     lhs_pack.as_mut_slice(),
                 )
@@ -426,7 +553,7 @@ backend_fns!(
 cfg_x86! {
     mod x86 {
         use super::view::{MatMut, MatRef};
-        use super::{Accum, Strategy, driver};
+        use super::{MatMulElement, Strategy, Update, driver};
         use crate::math::Float;
         use crate::simd::SimdVector;
         pub(super) use crate::simd::avx2::{f32x8::F32x8, f64x4::F64x4};
@@ -442,7 +569,7 @@ cfg_x86! {
 cfg_neon! {
     mod neon {
         use super::view::{MatMut, MatRef};
-        use super::{Accum, Strategy, driver};
+        use super::{MatMulElement, Strategy, Update, driver};
         use crate::math::Float;
         use crate::simd::SimdVector;
         pub(super) use crate::simd::neon::{f32x4::F32x4, f64x2::F64x2};
@@ -454,7 +581,7 @@ cfg_neon! {
 cfg_wasm! {
     mod wasm {
         use super::view::{MatMut, MatRef};
-        use super::{Accum, Strategy, driver};
+        use super::{MatMulElement, Strategy, Update, driver};
         use crate::math::Float;
         use crate::simd::SimdVector;
         pub(super) use crate::simd::wasm::{f32x4::F32x4, f64x2::F64x2};

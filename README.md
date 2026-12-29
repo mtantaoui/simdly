@@ -87,6 +87,7 @@ SSE4.1, then scalar).
 | Sums: `sum`, `asum`, `dot`, `nrm2`             | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | Extremes: `min`, `max`, `amax`, `argmin`, `argmax` | ✅  | ✅   | ✅     | ✅   | ✅   | ✅     |
 | Matrix product: `matmul`, `matmul_into`, `matmul_add_into` | ✅ | ✅ | ✅  | ✅   | ✅   | ✅     |
+| `matrix`: `gemm`, `syrk_lower` (transposed, strided, scaled) | ✅ | ✅ | ✅ | ✅  | ✅   | ✅     |
 
 The [book](book/) explains the maths behind each function and collects the
 benchmarks (`mdbook serve book`).
@@ -127,7 +128,7 @@ RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release        # SSE4.1
 | Feature | Default | Enables                                         |
 |---------|---------|-------------------------------------------------|
 | `std`   | yes     | runtime CPU detection; implies `alloc`          |
-| `alloc` | via `std` | `Vec`-returning slice APIs (`SliceExt::add`, …), matrix products (`SliceMatMul`) |
+| `alloc` | via `std` | `Vec`-returning slice APIs (`SliceExt::add`, …), matrix products (`SliceMatMul`, `matrix`) |
 | `rayon` | no      | `ParSliceMath`, `ParSliceExt`, `ParSliceReduce`, `ParSliceMatMul`: `par_sin`, `par_add`, `par_sum`, `par_matmul`, … on several threads; implies `std` |
 
 With `default-features = false` the crate is `no_std`.
@@ -145,10 +146,10 @@ let s = x.par_sin();
 let t = x.par_add(&s);
 ```
 
-Matrix products have `par_matmul`, `par_matmul_into` and
-`par_matmul_add_into`, which share each packed block of the right matrix
-between rayon's threads above `PARALLEL_MATMUL_THRESHOLD` (128³
-multiply-adds), again with the same results bit for bit.
+Matrix products have `par_matmul`, `par_matmul_into`, `par_matmul_add_into`,
+`matrix::par_gemm` and `matrix::par_syrk_lower`, which share each packed block
+of the right matrix between rayon's threads above `PARALLEL_MATMUL_THRESHOLD`
+(128³ multiply-adds), again with the same results bit for bit.
 
 ## License
 

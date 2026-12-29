@@ -19,7 +19,8 @@ assert_eq!(a.matmul(&b, 2, 3, 2), [58.0, 64.0, 139.0, 154.0]);
 `matmul_into` overwrites an existing output (never reading it, so its
 previous contents, NaNs included, do not matter) and `matmul_add_into` adds
 to it. With the `rayon` feature, `ParSliceMatMul` has the same three on
-several threads. Implementation:
+several threads. For transposed, strided or scaled matrices, see
+[`gemm`](./matrix.md). Implementation:
 [`src/matmul/`](https://github.com/mtantaoui/simdly/blob/main/src/matmul/).
 
 ## 1. Accuracy
@@ -116,7 +117,8 @@ Packing costs a copy of both operands, which small products do not repay:
   Tiles shrink to fit tiny products: one register tall when the output has
   at most one register of rows, and two columns wide for the last strip
   when at most two columns remain, so that small products do not spend most
-  of their multiply-adds on padding.
+  of their multiply-adds on padding. Tiles of full height have a kernel of
+  their own, without the test for a partial register at each step.
 - \\(C = A \cdot x\\) (\\(n = 1\\)) is a dot product per row of \\(A\\), with
   a register of partial sums added up at the end.
 - \\(y = x \cdot B\\) (\\(m = 1\\)) streams the rows of \\(B\\), four at a
@@ -148,24 +150,24 @@ Ultra 7 155H (AVX2, 4.8 GHz, peak 154 `f32` / 77 `f64` GFLOP/s),
 
 | Size              | `f32` simdly | `f32` faer | `f64` simdly | `f64` faer |
 |-------------------|-------------:|-----------:|-------------:|-----------:|
-| 8 × 8 × 8         | 28.9         | 28.8       | 21.6         | 24.6       |
-| 16 × 16 × 16      | 74.8         | 74.1       | 42.4         | 40.9       |
-| 32 × 32 × 32      | 98.5         | 79.3       | 51.0         | 49.3       |
-| 64 × 64 × 64      | 120.3        | 116.1      | 59.8         | 58.0       |
-| 128 × 128 × 128   | 124.9        | 123.1      | 60.5         | 63.5       |
-| 256 × 256 × 256   | 132.4        | 133.8      | 63.5         | 64.8       |
-| 512 × 512 × 512   | 133.5        | 135.6      | 63.7         | 65.5       |
-| 1024³             | 134.4        | 134.0      | 63.4         | 63.7       |
-| 2048³             | 129.8        | 129.6      | 62.5         | 63.1       |
-| 2048 × 32 × 2048  | 115.8        | 106.5      | 54.8         | 52.4       |
-| 2048 × 2048 × 1   | 26.7         | 19.2       | 9.1          | 6.1        |
-| 1 × 2048 × 2048   | 25.8         | 17.7       | 8.7          | 5.8        |
+| 8 × 8 × 8         | 35.4         | 29.7       | 25.9         | 26.4       |
+| 16 × 16 × 16      | 83.3         | 72.8       | 46.8         | 42.2       |
+| 32 × 32 × 32      | 116.4        | 81.2       | 58.9         | 49.2       |
+| 64 × 64 × 64      | 128.5        | 116.3      | 64.2         | 57.8       |
+| 128 × 128 × 128   | 128.9        | 123.7      | 66.2         | 64.7       |
+| 256 × 256 × 256   | 128.6        | 133.2      | 63.7         | 65.5       |
+| 512 × 512 × 512   | 132.6        | 135.7      | 64.1         | 64.8       |
+| 1024³             | 133.3        | 134.2      | 64.2         | 64.4       |
+| 2048³             | 130.8        | 131.5      | 62.9         | 64.2       |
+| 2048 × 32 × 2048  | 118.2        | 107.8      | 57.0         | 53.0       |
+| 2048 × 2048 × 1   | 29.9         | 22.9       | 9.2          | 6.1        |
+| 1 × 2048 × 2048   | 28.7         | 21.8       | 8.9          | 5.8        |
 
-GFLOP/s (\(2mnk\) per second), sizes \(m \times k \times n\). From 16³ up
+GFLOP/s (\(2mnk\) per second), sizes \(m \times k \times n\). From 128³ up
 simdly is within a few percent of faer, about 87 % of the core's peak for
-large products, and faster on matrix–vector products. At 8³ it matches faer
-for `f32` and is 12 % slower for `f64`, where faer's `nano-gemm` has a kernel
-for each small size.
+large products, and faster on small ones, whose tiles are mostly of full
+height, and on matrix–vector products. At 8³ `f64` the two are level: faer's
+`nano-gemm` has a kernel for each small size.
 
 On several threads (`cargo bench --bench matmul --features rayon --
 parallel`, `Par::rayon(0)` for faer, the mean of two runs; parallel results

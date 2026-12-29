@@ -24,7 +24,7 @@ use crate::detect::{Caches, caches};
 /// Block sizes for one product. All are positive; `mc` is a multiple of the
 /// kernel's `MR` and `nc` of its `NR`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Blocking {
+pub struct Blocking {
     pub(crate) mc: usize,
     pub(crate) kc: usize,
     pub(crate) nc: usize,

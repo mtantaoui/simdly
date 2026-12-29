@@ -31,6 +31,8 @@ pub(crate) mod sealed {
     pub trait Sealed {}
     impl Sealed for [f32] {}
     impl Sealed for [f64] {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
 }
 
 /// Element-wise arithmetic and comparisons on slices, using the fastest

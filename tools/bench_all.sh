@@ -42,7 +42,7 @@ cargo bench --features rayon --bench arithmetic --bench comparison --bench math 
     2>&1 | tee "$OUT/elementwise.log"
 
 echo "== matmul, one thread on CPU $CORE (about 15 minutes)"
-taskset -c "$CORE" cargo bench --bench matmul -- "square|shapes" 2>&1 | tee "$OUT/matmul-seq.log"
+taskset -c "$CORE" cargo bench --bench matmul -- "square|shapes|matrix" 2>&1 | tee "$OUT/matmul-seq.log"
 
 echo "== matmul, rayon's default pool: $threads threads (about 10 minutes)"
 cargo bench --features rayon --bench matmul -- parallel 2>&1 | tee "$OUT/matmul-par.log"

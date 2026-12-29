@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SliceMath::sin_cos_into`: `sin` and `cos` in one pass, into two slices, with
   the same bits as the two functions and 1.5–1.7× faster (AVX2); and
   `ParSliceMath::par_sin_cos_into`.
+- `matrix` module (with `alloc`): matrix products on views, `MatRef` and
+  `MatMut`, which can be transposed, strided, or blocks of larger matrices.
+  - `gemm`: `C = α·A·B + β·C`;
+  - `syrk_lower`: `C = α·Aᵀ·A + β·C` on the lower triangle, in about half the
+    time of `gemm` for large matrices;
+  - `par_gemm` and `par_syrk_lower` (`rayon` feature), with the same results
+    bit for bit.
+
+### Changed
+
+- `SliceMatMul` is faster on small and medium products (AVX2): by 2–10 % from
+  32 × 32 to 100 × 100, and by 5–30 % for most below. The results are the same.
 
 ## [0.1.4] - 2026-12-26
 

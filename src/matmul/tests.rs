@@ -1,13 +1,11 @@
 //! Matrix products on every backend this CPU supports, against a
-//! double-double reference, with the documented bound
-//! `|error| ≤ k · ε · Σₚ |a_ip · b_pj|` (plus slack for the final rounding
-//! and unfused backends).
+//! double-double reference, with the documented bounds.
 
 use std::vec::Vec;
 
 use super::blocking::Blocking;
 use super::view::{MatMut, MatRef};
-use super::{Accum, MatMulElement, SliceMatMul, Strategy};
+use super::{MatMulElement, Product, SliceMatMul, Strategy};
 use crate::Backend;
 use crate::testing::TestFloat;
 use crate::testing::dd::{dd_add, dd_mul};
@@ -73,6 +71,16 @@ impl<T: Copy> Matrix<T> {
         }
     }
 
+    /// The transpose, of the same elements.
+    fn transposed(self) -> Self {
+        Self {
+            rows: self.cols,
+            cols: self.rows,
+            col_major: !self.col_major,
+            ..self
+        }
+    }
+
     fn get(&self, i: usize, j: usize) -> T {
         self.data[if self.col_major {
             i + j * self.rows
@@ -82,87 +90,126 @@ impl<T: Copy> Matrix<T> {
     }
 }
 
-/// `c0 + a · b` (`c0` column-major, may be absent) to about 106 bits, and
-/// `|c0| + Σ |a·b|`, per element, column-major.
-fn reference<T: Element>(a: &Matrix<T>, b: &Matrix<T>, c0: Option<&[T]>) -> (Vec<f64>, Vec<f64>) {
-    let (m, k, n) = (a.rows, a.cols, b.cols);
-    let mut sums = Vec::with_capacity(m * n);
-    let mut sizes = Vec::with_capacity(m * n);
-    for j in 0..n {
-        for i in 0..m {
-            let init = c0.map_or(0.0, |c| c[i + j * m].to_f64());
-            let mut sum = (init, 0.0);
-            let mut size = init.abs();
-            for p in 0..k {
-                let (x, y) = (a.get(i, p).to_f64(), b.get(p, j).to_f64());
-                sum = dd_add(sum, dd_mul((x, 0.0), (y, 0.0)));
-                size += (x * y).abs();
+/// Values of `(α, β)`: `SliceMatMul`'s two, then others.
+const SCALES: [(f64, f64); 4] = [(1.0, 0.0), (1.0, 1.0), (-1.0, 0.0), (0.7, -1.3)];
+/// [`SCALES`] without scaling, for the tests of the kernel, which does none.
+const UNSCALED: &[(f64, f64)] = &[SCALES[0], SCALES[1]];
+
+/// `a · b`, to about 106 bits for `f64`, and the sum of the magnitudes of its
+/// terms, per element, column-major; and a `c0`, to check `α · a · b + β · c0`
+/// for any `(α, β)`.
+struct Reference<T> {
+    c0: Vec<T>,
+    products: Vec<((f64, f64), f64)>,
+}
+
+impl<T: Element> Reference<T> {
+    fn new(a: &Matrix<T>, b: &Matrix<T>, c0: Vec<T>) -> Self {
+        let mut products = Vec::with_capacity(c0.len());
+        for j in 0..b.cols {
+            for i in 0..a.rows {
+                let (mut sum, mut size) = ((0.0, 0.0), 0.0);
+                for p in 0..a.cols {
+                    let (x, y) = (a.get(i, p).to_f64(), b.get(p, j).to_f64());
+                    if T::EPS > 1e-10 {
+                        // Products of `f32` are exact in `f64`, and their sum
+                        // in `f64` is far more accurate than the bound.
+                        sum.0 += x * y;
+                    } else {
+                        sum = dd_add(sum, dd_mul((x, 0.0), (y, 0.0)));
+                    }
+                    size += (x * y).abs();
+                }
+                products.push((sum, size));
             }
-            sums.push(sum.0 + sum.1);
-            sizes.push(size);
+        }
+        Self { c0, products }
+    }
+
+    /// `got` (column-major) is `α · a · b + β · c0`, within the bound of
+    /// `crate::matrix` for sums of `k` terms.
+    fn assert_close(
+        &self,
+        what: impl Fn() -> std::string::String,
+        got: &[T],
+        (alpha, beta): (T, T),
+        k: usize,
+    ) {
+        let (alpha, beta) = (alpha.to_f64(), beta.to_f64());
+        let bound = (k + 1) as f64 * T::EPS;
+        for (idx, (&g, (&c0, &(sum, size)))) in got
+            .iter()
+            .zip(self.c0.iter().zip(&self.products))
+            .enumerate()
+        {
+            let c0 = c0.to_f64();
+            let want = dd_add(dd_mul(sum, (alpha, 0.0)), dd_mul((c0, 0.0), (beta, 0.0)));
+            let err = ((g.to_f64() - want.0) - want.1).abs();
+            let bound = bound * (size * alpha.abs() + (beta * c0).abs());
+            assert!(
+                err <= bound,
+                "{}, element {idx}: got {g:?}, want {}, error {err:e} > {bound:e}",
+                what(),
+                want.0,
+            );
         }
     }
-    (sums, sizes)
 }
 
-/// `got` (column-major) is within the bound of the reference.
-fn assert_close<T: Element>(what: &str, got: &[T], (sums, sizes): &(Vec<f64>, Vec<f64>), k: usize) {
-    let bound = (k + 2) as f64 * T::EPS;
-    for (idx, (&g, (&want, &size))) in got.iter().zip(sums.iter().zip(sizes)).enumerate() {
-        let err = (g.to_f64() - want).abs();
-        assert!(
-            err <= bound * size,
-            "{what}, element {idx}: got {g:?}, want {want}, error {err:e} > {:e}",
-            bound * size,
-        );
-    }
+/// Runs `product` on `backend`, packed with the given block sizes if any;
+/// `false` if the CPU does not support it.
+fn run_on<T: Element>(
+    backend: Backend,
+    product: Option<Product<'_, T>>,
+    blocking: Option<Blocking>,
+) -> bool {
+    let Some(p) = product else {
+        return backend.is_available();
+    };
+    let strategy = blocking.map_or(p.strategy, |b| Strategy::Packed(Some(b)));
+    T::gemm_on(backend, p.dst, p.lhs, p.rhs, p.update, strategy)
 }
 
-/// `Auto` without block sizes, the packed nest with them.
-fn strategy(blocking: Option<Blocking>) -> Strategy {
-    blocking.map_or(Strategy::Auto, |b| Strategy::Packed(Some(b)))
-}
-
-/// `c = a · b` (or `c += a · b`) on every available backend, column-major
-/// destination, checked against the reference.
+/// `c = α · a · b + β · c` on every available backend, for [`SCALES`] and a
+/// column-major `c`, checked against the reference.
 fn check_product<T: Element>(a: &Matrix<T>, b: &Matrix<T>, blocking: Option<Blocking>, seed: u64) {
-    let (m, k, n) = (a.rows, a.cols, b.cols);
-    let c0: Vec<T> = random(m * n, seed);
-    let replace = reference(a, b, None);
-    let add = reference(a, b, Some(&c0));
-    for backend in BACKENDS {
-        let what = std::format!(
-            "{} {backend} {m}×{k}·{k}×{n} a{} b{} {blocking:?}",
-            T::NAME,
-            if a.col_major { "ᶜ" } else { "ʳ" },
-            if b.col_major { "ᶜ" } else { "ʳ" },
-        );
-        // `Replace` must not read the destination: start it with NaNs.
-        let mut c = std::vec![T::from_f64(f64::NAN); m * n];
-        let dst = MatMut::new(&mut c, m, n, 1, m);
-        if !T::gemm_on(
-            backend,
-            dst,
-            a.view(),
-            b.view(),
-            Accum::Replace,
-            strategy(blocking),
-        ) {
-            continue;
-        }
-        assert_close(&std::format!("{what} replace"), &c, &replace, k);
+    check_scaled(a, b, blocking, &SCALES, seed);
+}
 
-        let mut c = c0.clone();
-        let dst = MatMut::new(&mut c, m, n, 1, m);
-        T::gemm_on(
-            backend,
-            dst,
-            a.view(),
-            b.view(),
-            Accum::Add,
-            strategy(blocking),
-        );
-        assert_close(&std::format!("{what} add"), &c, &add, k);
+/// [`check_product`] for these `(α, β)`.
+fn check_scaled<T: Element>(
+    a: &Matrix<T>,
+    b: &Matrix<T>,
+    blocking: Option<Blocking>,
+    scales: &[(f64, f64)],
+    seed: u64,
+) {
+    let (m, k, n) = (a.rows, a.cols, b.cols);
+    let reference = Reference::new(a, b, random(m * n, seed));
+    for backend in BACKENDS {
+        for &(alpha, beta) in scales {
+            // `β = 0` must not read the destination: start it with NaNs.
+            let mut c = if beta == 0.0 {
+                std::vec![T::from_f64(f64::NAN); m * n]
+            } else {
+                reference.c0.clone()
+            };
+            let scales = (T::from_f64(alpha), T::from_f64(beta));
+            let dst = MatMut::col_major(&mut c, m, n);
+            let product = Product::gemm(scales.0, a.view(), b.view(), scales.1, dst);
+            if !run_on(backend, product, blocking) {
+                break;
+            }
+            let what = || {
+                std::format!(
+                    "{} {backend} {alpha} · {m}×{k}·{k}×{n} + {beta} · c, a{} b{} {blocking:?}",
+                    T::NAME,
+                    if a.col_major { "ᶜ" } else { "ʳ" },
+                    if b.col_major { "ᶜ" } else { "ʳ" },
+                )
+            };
+            reference.assert_close(what, &c, scales, k);
+        }
     }
 }
 
@@ -180,8 +227,8 @@ fn every_shape<T: Element>() {
                 let b = Matrix::new(random::<T>(k * n, !seed), k, n, false);
                 // The shortcuts for small and thin products, then the packed
                 // loop nest.
-                check_product(&a, &b, None, seed);
-                check_product(&a, &b, Some(DEFAULT_BLOCKS), seed);
+                check_scaled(&a, &b, None, UNSCALED, seed);
+                check_scaled(&a, &b, Some(DEFAULT_BLOCKS), UNSCALED, seed);
             }
         }
     }
@@ -213,16 +260,11 @@ fn in_place_matches_packed<T: Element>() {
         for backend in BACKENDS {
             let mut results = std::vec::Vec::new();
             for blocking in [None, Some(DEFAULT_BLOCKS)] {
-                let mut c = std::vec![T::from_f64(0.0); m * n];
-                let dst = MatMut::new(&mut c, m, n, 1, m);
-                if T::gemm_on(
-                    backend,
-                    dst,
-                    a.view(),
-                    b.view(),
-                    Accum::Replace,
-                    strategy(blocking),
-                ) {
+                let zero = T::from_f64(0.0);
+                let mut c = std::vec![zero; m * n];
+                let dst = MatMut::col_major(&mut c, m, n);
+                let product = Product::gemm(T::ONE, a.view(), b.view(), zero, dst);
+                if run_on(backend, product, blocking) {
                     results.push(c);
                 }
             }
@@ -376,7 +418,255 @@ fn larger_than_the_blocks() {
     let (m, k, n) = (300, 1100, 4200);
     let a = Matrix::new(random::<f32>(m * k, 7), m, k, false);
     let b = Matrix::new(random::<f32>(k * n, 8), k, n, false);
-    check_product(&a, &b, None, 9);
+    check_scaled(&a, &b, None, &[SCALES[0], SCALES[3]], 9);
+}
+
+/// Where the elements of a matrix are in its slice.
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    Rows,
+    Columns,
+    /// Row-major, with a gap after each row.
+    PaddedRows,
+    /// Column-major, with a gap after each column.
+    PaddedColumns,
+    /// Neither the rows nor the columns contiguous.
+    Strided,
+}
+
+const LAYOUTS: [Layout; 5] = [
+    Layout::Rows,
+    Layout::Columns,
+    Layout::PaddedRows,
+    Layout::PaddedColumns,
+    Layout::Strided,
+];
+
+impl Layout {
+    fn strides(self, rows: usize, cols: usize) -> (usize, usize) {
+        match self {
+            Self::Rows => (cols, 1),
+            Self::Columns => (1, rows),
+            Self::PaddedRows => (cols + 3, 1),
+            Self::PaddedColumns => (1, rows + 5),
+            Self::Strided => (3 * cols + 1, 3),
+        }
+    }
+
+    fn len(self, rows: usize, cols: usize) -> usize {
+        let (rs, cs) = self.strides(rows, cols);
+        rs * rows + cs * cols
+    }
+
+    fn view<T>(self, data: &[T], rows: usize, cols: usize) -> MatRef<'_, T> {
+        let (rs, cs) = self.strides(rows, cols);
+        MatRef::new(data, rows, cols, rs, cs)
+    }
+
+    fn view_mut<T>(self, data: &mut [T], rows: usize, cols: usize) -> MatMut<'_, T> {
+        let (rs, cs) = self.strides(rows, cols);
+        MatMut::new(data, rows, cols, rs, cs)
+    }
+}
+
+/// The elements of a view, row by row.
+fn elements<T: Copy>(m: MatRef<'_, T>) -> Vec<T> {
+    (0..m.rows)
+        .flat_map(|i| (0..m.cols).map(move |j| *m.get(i, j).unwrap()))
+        .collect()
+}
+
+/// Every layout of `a`, `b` and `c`, transposed operands included (a
+/// transposed layout is another one): right products, with the elements of
+/// `c`'s slice outside the matrix untouched.
+fn strided<T: Element>() {
+    let mut seed = 5000;
+    for (m, k, n) in [(1, 9, 1), (1, 6, 14), (14, 6, 1), (3, 2, 5), (37, 11, 29)] {
+        for (la, lb) in LAYOUTS
+            .into_iter()
+            .flat_map(|la| LAYOUTS.map(|lb| (la, lb)))
+        {
+            seed += 1;
+            let (a, b) = (
+                random::<T>(la.len(m, k), seed),
+                random::<T>(lb.len(k, n), !seed),
+            );
+            let (a, b) = (la.view(&a, m, k), lb.view(&b, k, n));
+            let reference = Reference::new(
+                &Matrix::new(elements(b), k, n, false).transposed(),
+                &Matrix::new(elements(a), m, k, false).transposed(),
+                random(m * n, seed ^ 5),
+            );
+            for lc in LAYOUTS {
+                for backend in BACKENDS {
+                    for (alpha, beta) in SCALES {
+                        let scales = (T::from_f64(alpha), T::from_f64(beta));
+                        let gap = T::from_f64(77.0);
+                        let mut c = std::vec![gap; lc.len(m, n)];
+                        let mut dst = lc.view_mut(&mut c, m, n);
+                        for i in 0..m {
+                            for j in 0..n {
+                                // SAFETY: inside the matrix.
+                                unsafe { *dst.ptr(i, j) = reference.c0[i * n + j] };
+                            }
+                        }
+                        let product = Product::gemm(scales.0, a, b, scales.1, dst);
+                        if !run_on(backend, product, None) {
+                            break;
+                        }
+                        let what = || {
+                            std::format!(
+                                "{} {backend} {m}×{k}×{n} {la:?} {lb:?} {lc:?} {alpha} {beta}",
+                                T::NAME
+                            )
+                        };
+                        let got = elements(lc.view(&c, m, n));
+                        reference.assert_close(what, &got, scales, k);
+                        let gaps = c.iter().filter(|x| x.to_f64() == 77.0).count();
+                        assert_eq!(gaps, c.len() - m * n, "{}: gaps written", what());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strided_f32() {
+    strided::<f32>();
+}
+
+#[test]
+fn strided_f64() {
+    strided::<f64>();
+}
+
+/// `syrk_lower` gives `gemm`'s bits on and below the diagonal, and touches
+/// nothing above it, for every layout and with blocks small enough to cut the
+/// triangle everywhere.
+fn syrk_is_half_of_gemm<T: Element>() {
+    let blocks = Blocking {
+        mc: 32,
+        kc: 5,
+        nc: 24,
+    };
+    let mut seed = 6000;
+    for (k, n) in [(3, 2), (5, 7), (1, 13), (12, 33), (7, 70)] {
+        for la in LAYOUTS {
+            for lc in LAYOUTS {
+                for blocking in [None, Some(blocks)] {
+                    seed += 1;
+                    let a = random::<T>(la.len(k, n), seed);
+                    let a = la.view(&a, k, n);
+                    let mut c0 = random::<T>(lc.len(n, n), !seed);
+                    // Never read: a NaN there must not spread.
+                    let mut view = lc.view_mut(&mut c0, n, n);
+                    // SAFETY: `n > 1`.
+                    unsafe { *view.ptr(0, n - 1) = T::from_f64(f64::NAN) };
+                    for backend in BACKENDS {
+                        for (alpha, beta) in SCALES {
+                            let (alpha, beta) = (T::from_f64(alpha), T::from_f64(beta));
+                            let (mut half, mut full) = (c0.clone(), c0.clone());
+                            let dst = lc.view_mut(&mut half, n, n);
+                            let product = Product::syrk_lower(alpha, a, beta, dst);
+                            if !run_on(backend, product, blocking) {
+                                break;
+                            }
+                            let dst = lc.view_mut(&mut full, n, n);
+                            run_on(backend, Product::gemm(alpha, a.t(), a, beta, dst), blocking);
+                            // Above the diagonal, what was there.
+                            let (full, before) = (lc.view(&full, n, n), lc.view(&c0, n, n));
+                            let mut want = c0.clone();
+                            let mut dst = lc.view_mut(&mut want, n, n);
+                            for i in 0..n {
+                                for j in 0..n {
+                                    let x = if i >= j { full } else { before };
+                                    // SAFETY: inside the matrix.
+                                    unsafe { *dst.ptr(i, j) = *x.ptr(i, j) };
+                                }
+                            }
+                            let what = std::format!(
+                                "{} {backend} syrk {k}×{n} {la:?} {lc:?} {blocking:?}",
+                                T::NAME
+                            );
+                            crate::testing::assert_same(&half, &want, &what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn syrk_is_half_of_gemm_f32() {
+    syrk_is_half_of_gemm::<f32>();
+}
+
+#[test]
+fn syrk_is_half_of_gemm_f64() {
+    syrk_is_half_of_gemm::<f64>();
+}
+
+/// `gemm(1, a, b, 0 or 1, c)` is `matmul_into` or `matmul_add_into`.
+#[test]
+fn gemm_is_matmul() {
+    for (m, k, n) in [(1, 40, 1), (1, 9, 30), (30, 9, 1), (23, 17, 31)] {
+        let (a, b): (Vec<f32>, Vec<f32>) = (random(m * k, 1), random(k * n, 2));
+        let c0: Vec<f32> = random(m * n, 3);
+        for beta in [0.0, 1.0] {
+            let (mut got, mut want) = (c0.clone(), c0.clone());
+            crate::matrix::gemm(
+                1.0,
+                MatRef::row_major(&a, m, k),
+                MatRef::row_major(&b, k, n),
+                beta,
+                MatMut::row_major(&mut got, m, n),
+            );
+            if beta == 0.0 {
+                a.matmul_into(&b, &mut want, m, k, n);
+            } else {
+                a.matmul_add_into(&b, &mut want, m, k, n);
+            }
+            crate::testing::assert_same(&got, &want, &std::format!("{m}×{k}×{n} β = {beta}"));
+        }
+    }
+}
+
+/// `α = 0` and `k = 0` do not read the operands; `β` is still applied, and
+/// only below the diagonal by `syrk_lower`.
+#[test]
+fn nothing_to_multiply() {
+    use crate::matrix::{gemm, syrk_lower};
+    let nan = [f64::NAN; 4];
+    let nan = MatRef::row_major(&nan, 2, 2);
+    let empty = MatRef::row_major(&[], 0, 2);
+    for (a, alpha) in [(nan, 0.0), (empty, 1.0)] {
+        for (beta, want) in [(0.0, 0.0), (1.0, 3.0), (-2.0, -6.0)] {
+            // `β = 0` does not read `c`.
+            let start = if beta == 0.0 { f64::NAN } else { 3.0 };
+            let mut c = [start; 4];
+            gemm(alpha, a.t(), a, beta, MatMut::row_major(&mut c, 2, 2));
+            assert_eq!(c, [want; 4]);
+            let mut c = [start, 5.0, start, start];
+            syrk_lower(alpha, a, beta, MatMut::row_major(&mut c, 2, 2));
+            assert_eq!(c, [want, 5.0, want, want]);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "columns of a and rows of b differ")]
+fn gemm_rejects_mismatched_operands() {
+    let a = MatRef::row_major(&[1.0_f32; 6], 2, 3);
+    crate::matrix::gemm(1.0, a, a, 0.0, MatMut::row_major(&mut [0.0; 6], 2, 3));
+}
+
+#[test]
+#[should_panic(expected = "c is not square")]
+fn syrk_rejects_a_rectangular_output() {
+    let a = MatRef::row_major(&[1.0_f32; 6], 2, 3);
+    crate::matrix::syrk_lower(1.0, a, 0.0, MatMut::row_major(&mut [0.0; 6], 2, 3));
 }
 
 /// The public, row-major API agrees with the plain triple loop.
@@ -428,21 +718,19 @@ fn special_values() {
         ([inf, inf], [1.0, -1.0], nan), // ∞ − ∞
         ([-inf, 2.0], [1.0, 3.0], -inf),
     ];
-    for (backend, strategy) in BACKENDS
+    for (backend, blocking) in BACKENDS
         .into_iter()
-        .flat_map(|b| [(b, Strategy::Auto), (b, Strategy::Packed(None))])
+        .flat_map(|b| [(b, None), (b, Some(DEFAULT_BLOCKS))])
     {
         for (a, b, want) in cases {
             let mut c = [0.0_f32];
             let a_view = MatRef::row_major(&a, 1, 2);
             let b_view = MatRef::row_major(&b, 2, 1);
-            if !f32::gemm_on(
+            let dst = MatMut::row_major(&mut c, 1, 1);
+            if !run_on(
                 backend,
-                MatMut::new(&mut c, 1, 1, 1, 1),
-                a_view,
-                b_view,
-                Accum::Replace,
-                strategy,
+                Product::gemm(1.0, a_view, b_view, 0.0, dst),
+                blocking,
             ) {
                 continue;
             }
