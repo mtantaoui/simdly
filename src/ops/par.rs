@@ -10,9 +10,9 @@ use rayon::prelude::*;
 use super::arith::BinaryOp;
 use super::{
     AddOp, ArithElement, AxpbyOp, AxpyOp, ClampBoundsOp, CmpElement, CmpOp, DivOp, EqOp, GeOp,
-    GtOp, LeOp, LtOp, Map, MapOp, MaxOp, MinOp, MulAddOp, MulAddScalarOp, MulOp, NeOp, Select,
-    SubOp, as_uninit, binary_scalar_to_vec, binary_to_vec, check_lengths, debug_check_bounds,
-    map_to_vec,
+    GtOp, LeOp, LtOp, Map, MapOp, MaxOp, MinOp, MulAddOp, MulAddScalarOp, MulOp, NeOp, Outer,
+    Select, SubOp, as_uninit, binary_scalar_to_vec, binary_to_vec, check_lengths, check_outer,
+    debug_check_bounds, map_to_vec, outer_len,
 };
 use crate::reduce::ReduceElement;
 use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_EXT_THRESHOLD};
@@ -25,7 +25,8 @@ use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_EXT_THRESHOLD};
 /// calling thread, as `SliceExt` does: these operations do so little work per
 /// element that shorter slices do not pay for the threads. The results are
 /// the same, bit for bit, as `SliceExt`'s, and so are the panics on slices of
-/// different lengths.
+/// different lengths. For an outer product, the length that counts is the
+/// output's.
 ///
 /// On long slices they are limited by memory bandwidth: threads help because
 /// several cores move data faster than one, but less than for the math
@@ -43,7 +44,7 @@ use crate::{PARALLEL_CHUNK_SIZE, PARALLEL_EXT_THRESHOLD};
 /// # Panics
 ///
 /// Every method taking slices panics if one of them and `self` have different
-/// lengths.
+/// lengths, except the outer products, as in `SliceExt`.
 pub trait ParSliceExt<T>: super::sealed::Sealed {
     /// [`SliceExt::add`](crate::SliceExt::add) on several threads.
     fn par_add(&self, rhs: &[T]) -> Vec<T>;
@@ -125,6 +126,10 @@ pub trait ParSliceExt<T>: super::sealed::Sealed {
     fn par_clamp_bounds_assign(&mut self, lo: &[T], hi: &[T]);
     /// [`SliceExt::select_assign`](crate::SliceExt::select_assign) on several threads.
     fn par_select_assign(&mut self, mask: &[bool], other: &[T]);
+    /// [`SliceExt::outer`](crate::SliceExt::outer) on several threads.
+    fn par_outer(&self, rhs: &[T]) -> Vec<T>;
+    /// [`SliceExt::outer_into`](crate::SliceExt::outer_into) on several threads.
+    fn par_outer_into(&self, rhs: &[T], out: &mut [T]);
 
     /// [`SliceExt::less_into`](crate::SliceExt::less_into) on several threads.
     fn par_less_into(&self, rhs: &[T], out: &mut [bool]);
@@ -216,6 +221,22 @@ macro_rules! impl_par_slice_ext {
                 #[inline]
                 fn par_select_assign(&mut self, mask: &[bool], other: &[$T]) {
                     par_select_in_place(self, mask, other);
+                }
+
+                #[inline]
+                fn par_outer(&self, rhs: &[$T]) -> Vec<$T> {
+                    let len = outer_len(self.len(), rhs.len());
+                    let mut out = Vec::with_capacity(len);
+                    par_outer(self, rhs, &mut out.spare_capacity_mut()[..len]);
+                    // SAFETY: `par_outer` initialised the first `len` elements.
+                    unsafe { out.set_len(len) };
+                    out
+                }
+
+                #[inline]
+                fn par_outer_into(&self, rhs: &[$T], out: &mut [$T]) {
+                    check_outer(self.len(), rhs.len(), out.len());
+                    par_outer(self, rhs, as_uninit(out));
                 }
 
                 par_cmp_into!($T; par_less_into par_less_scalar_into LtOp, par_less_equal_into par_less_equal_scalar_into LeOp, par_greater_into par_greater_scalar_into GtOp, par_greater_equal_into par_greater_equal_scalar_into GeOp, par_equal_into par_equal_scalar_into EqOp, par_not_equal_into par_not_equal_scalar_into NeOp);
@@ -439,6 +460,18 @@ fn par_select_in_place<T: ReduceElement>(x: &mut [T], mask: &[bool], other: &[T]
         .zip(mask.par_chunks(PARALLEL_CHUNK_SIZE))
         .zip(other.par_chunks(PARALLEL_CHUNK_SIZE))
         .for_each(|((x, mask), other)| T::run(Select::new(x, mask, other)));
+}
+
+/// The outer product of `x` and `y` into `out`, which has its length; on return
+/// all of `out` is initialised. Chunks of `out` need not be whole rows, so two
+/// long rows are shared among threads as well as many short ones.
+fn par_outer<T: ReduceElement>(x: &[T], y: &[T], out: &mut [MaybeUninit<T>]) {
+    if out.len() <= PARALLEL_EXT_THRESHOLD {
+        return T::run(Outer::new(x, y, 0, out));
+    }
+    out.par_chunks_mut(PARALLEL_CHUNK_SIZE)
+        .enumerate()
+        .for_each(|(i, out)| T::run(Outer::new(x, y, i * PARALLEL_CHUNK_SIZE, out)));
 }
 
 #[cfg(test)]
@@ -794,6 +827,47 @@ mod tests {
             check::<f32>(len);
             check::<f64>(len);
         }
+    }
+
+    /// Outer products of every shape: long rows, short ones, and below the
+    /// threshold.
+    fn check_outer<T: TestFloat>()
+    where
+        [T]: SliceExt<T> + ParSliceExt<T>,
+    {
+        let (a, b) = inputs::<T>(LEN);
+        for (m, n) in [
+            (0, 5),
+            (5, 0),
+            (30, 40),
+            (1, LEN),
+            (LEN, 1),
+            (2, LEN / 2),
+            (LEN / 3, 3),
+            (731, 733),
+        ] {
+            let (x, y) = (&a[..m], &b[..n]);
+            let want = x.outer(y);
+            let what = std::format!("par_outer {} {m}×{n}", T::NAME);
+            assert_same(&x.par_outer(y), &want, &what);
+            let mut out = std::vec![T::from_f64(1.0); m * n];
+            x.par_outer_into(y, &mut out);
+            assert_same(&out, &want, &what);
+        }
+    }
+
+    #[test]
+    fn par_outer_matches_sequential() {
+        const { assert!(731 * 733 > PARALLEL_EXT_THRESHOLD) };
+        check_outer::<f32>();
+        check_outer::<f64>();
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn par_outer_into_wrong_length_panics() {
+        let a = std::vec![1.0_f32; LEN];
+        a.par_outer_into(&[1.0], &mut std::vec![0.0; LEN - 1]);
     }
 
     #[test]

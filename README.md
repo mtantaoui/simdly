@@ -8,7 +8,7 @@ SIMD implementations of mathematical functions, reductions and matrix
 multiplication for Rust, with a documented worst-case error bound for every function.
 
 simdly provides element-wise arithmetic, multiply-add (`axpy`, …), comparisons (like
-NumPy's), selection by a mask, `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `sin_cos_into`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
+NumPy's), selection by a mask, outer products, `abs`, `ceil`, `floor`, `trunc`, `round`, `round_ties_even`, `neg`, `recip`, `sign`, `clamp`, `fmod`, `remainder`, `sqrt`, `cbrt`, `exp`, `erf`, `gelu`, `ln`, `log1p`, `powf`, `powi`, `sigmoid`, `log_sigmoid`, `softplus`, `acos`, `asin`, `atan`, `atan2`, `hypot`, `hypot3`, `hypot4`, `sin`, `cos`, `sin_cos_into`, `tan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh` on `f32` and `f64` slices, reductions (`sum`, `dot`, norms, `min`, `argmin`, …) and matrix
 products of row-major matrices, on every backend; see
 [Supported operations](#supported-operations).
 
@@ -50,6 +50,7 @@ SSE4.1, then scalar).
 | Comparisons: `less` … `not_equal`, `_scalar`, `_into` | ✅ | ✅ | ✅     | ✅   | ✅   | ✅     |
 | Multiply-add: `axpy`, `axpby`, `mul_add`, `mul_add_assign`, `mul_add_scalar_assign` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Element-wise: `min_assign`, `max_assign`, `clamp_bounds_assign`, `select_assign` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Outer product: `outer`, `outer_into`           | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `abs`                                          | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `acos`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
 | `asin`                                         | ✅      | ✅   | ✅     | ✅   | ✅   | ✅     |
@@ -149,7 +150,7 @@ let t = x.par_add(&s);
 Matrix products have `par_matmul`, `par_matmul_into`, `par_matmul_add_into`,
 `matrix::par_gemm` and `matrix::par_syrk_lower`, which share each packed block
 of the right matrix between rayon's threads above `PARALLEL_MATMUL_THRESHOLD`
-(128³ multiply-adds), again with the same results bit for bit.
+(128³ multiply-adds; half as many for matrix–vector products), again with the same results bit for bit.
 
 ## License
 

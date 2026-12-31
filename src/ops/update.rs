@@ -1,13 +1,14 @@
 //! The element-wise operations of [`SliceExt`](super::SliceExt) that combine
 //! several slices, or slices and scalars: `axpy`, `axpby`, `mul_add`,
-//! `min_assign`, `max_assign`, `clamp_bounds_assign` and `select_assign`.
+//! `min_assign`, `max_assign`, `clamp_bounds_assign`, `select_assign` and
+//! `outer`.
 //!
-//! All but the last are a [`MapOp`], run by one loop, [`Map`]; `select_assign`
-//! also reads `bool`s and has its own, [`Select`]. Both are [`Kernel`]s, run on
-//! the fastest backend as the reductions are.
+//! All but the last two are a [`MapOp`], run by one loop, [`Map`];
+//! `select_assign` also reads `bool`s and has its own, [`Select`]; `outer` runs
+//! a [`Map`] per row, in [`Outer`]. All three are [`Kernel`]s, run on the
+//! fastest backend as the reductions are.
 
 use core::marker::PhantomData;
-#[cfg(feature = "alloc")]
 use core::mem::MaybeUninit;
 
 use super::Compare;
@@ -54,6 +55,8 @@ map_ops! {
     /// `x`, or `lo` if it is less, then `hi` if that is greater. Comparisons
     /// with NaN are false, so a NaN `x` stays and a NaN bound does nothing.
     ClampBoundsOp<3, 0>: |[x, lo, hi], []| hi.lesser(lo.greater(x));
+    /// `a·x`, a row of an outer product.
+    ScaleOp<1, 1>: |[x], [a]| a * x;
 }
 
 /// `dst[i] = Op([src[0][i], ..], s)`. Built by [`in_place`](Self::in_place) or
@@ -95,7 +98,6 @@ impl<'a, T, Op: MapOp<N, K>, const N: usize, const K: usize> Map<'a, T, Op, N, K
     /// # Panics
     ///
     /// If the slices have different lengths.
-    #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(super) fn uninit(src: [&'a [T]; N], s: [T; K], out: &'a mut [MaybeUninit<T>]) -> Self {
         for x in src {
@@ -240,6 +242,100 @@ impl<T> Kernel<T> for Select<'_, T> {
     }
 }
 
+/// The elements from `start` on of the row-major outer product of `x` and `y`,
+/// `x[i] * y[j]` at `i * y.len() + j`, into `out`; running it initialises all
+/// of `out`. Any `start` gives the same elements, so a product can be cut
+/// anywhere, rows included.
+pub(super) struct Outer<'a, T> {
+    x: &'a [T],
+    y: &'a [T],
+    start: usize,
+    out: &'a mut [MaybeUninit<T>],
+}
+
+impl<'a, T> Outer<'a, T> {
+    /// `start + out.len()` must be at most `x.len() * y.len()`; otherwise
+    /// running it panics.
+    #[inline(always)]
+    pub(super) fn new(x: &'a [T], y: &'a [T], start: usize, out: &'a mut [MaybeUninit<T>]) -> Self {
+        Self { x, y, start, out }
+    }
+}
+
+impl<T> Kernel<T> for Outer<'_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn run<V, const R: usize>(self)
+    where
+        V: SimdVector<Scalar = T> + Reduce<Elem = T>,
+        T: Element + SimdVector<Scalar = T> + Float<Elem = T>,
+    {
+        let Self { x, y, start, out } = self;
+        if out.is_empty() {
+            return;
+        }
+        let n = y.len();
+        assert!(
+            start + out.len() <= x.len() * n,
+            "output longer than the outer product"
+        );
+        // Part of a row, then whole rows, then what is left.
+        let (mut row, column) = (start / n, start % n);
+        let head = if column == 0 {
+            0
+        } else {
+            (n - column).min(out.len())
+        };
+        let (first, mut rest) = out.split_at_mut(head);
+        if head > 0 {
+            let map = Map::<_, ScaleOp, 1, 1>::uninit([&y[column..][..head]], [x[row]], first);
+            // SAFETY: guaranteed by the caller.
+            unsafe { map.run::<V, R>() };
+            row += 1;
+        }
+
+        // A row's tail is stored as a whole register: the excess is in the next
+        // rows, which are written later. The last rows, with no room for it,
+        // are left out. Short rows are then much faster than with partial
+        // stores.
+        let full = n - n % V::LANES;
+        let tail = n - full;
+        let width = n.next_multiple_of(V::LANES);
+        let rows = if rest.len() < width {
+            0
+        } else {
+            (rest.len() - width) / n + 1
+        };
+        // SAFETY: the caller guarantees the ISA; `tail < LANES` elements of `y`
+        // remain from `full`.
+        let last = unsafe { V::load_partial(y.as_ptr().add(full), tail) };
+        for (i, &a) in x[row..][..rows].iter().enumerate() {
+            // SAFETY: the caller guarantees the ISA. `y` holds `full` elements,
+            // and `rest` holds `width` from `i · n` on, as `i < rows`.
+            unsafe {
+                let out = rest.as_mut_ptr().add(i * n).cast::<T>();
+                let a = V::splat(a);
+                let mut j = 0;
+                while j < full {
+                    ScaleOp::apply([V::load(y.as_ptr().add(j))], [a]).store(out.add(j));
+                    j += V::LANES;
+                }
+                if tail > 0 {
+                    ScaleOp::apply([last], [a]).store(out.add(full));
+                }
+            }
+        }
+
+        rest = &mut rest[rows * n..];
+        for (out, &a) in rest.chunks_mut(n).zip(&x[row + rows..]) {
+            let map = Map::<_, ScaleOp, 1, 1>::uninit([&y[..out.len()]], [a], out);
+            // SAFETY: guaranteed by the caller.
+            unsafe { map.run::<V, R>() };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +397,33 @@ mod tests {
             guarded(self.0, |x| {
                 // SAFETY: guaranteed by the caller.
                 unsafe { Select::new(x, self.1, self.2).run::<V, R>() }
+            })
+        }
+    }
+
+    /// `len` elements of `Outer` from `start` on, followed by [`GUARD`]
+    /// elements.
+    struct OuterToVec<'a, T> {
+        x: &'a [T],
+        y: &'a [T],
+        start: usize,
+        len: usize,
+    }
+
+    impl<T: TestFloat> Kernel<T> for OuterToVec<'_, T> {
+        type Output = Vec<T>;
+
+        #[inline(always)]
+        unsafe fn run<V, const R: usize>(self) -> Vec<T>
+        where
+            V: SimdVector<Scalar = T> + Reduce<Elem = T>,
+            T: Element + SimdVector<Scalar = T> + Float<Elem = T>,
+        {
+            let before = std::vec![T::from_f64(-7.25); self.len];
+            guarded(&before, |out| {
+                let out = crate::ops::as_uninit(out);
+                // SAFETY: guaranteed by the caller.
+                unsafe { Outer::new(self.x, self.y, self.start, out).run::<V, R>() }
             })
         }
     }
@@ -518,5 +641,57 @@ mod tests {
     #[test]
     fn exact_operations_match_scalar_models_f64() {
         check_exact_everywhere::<f64>();
+    }
+
+    /// Every element of the outer product is the rounded product, on every
+    /// backend, wherever the output starts and ends.
+    fn check_outer<T: Real>(x: &[T], y: &[T]) {
+        let want: Vec<T> = x
+            .iter()
+            .flat_map(|&x| y.iter().map(move |&y| x * y))
+            .collect();
+        let total = want.len();
+        for (start, end) in [
+            (0, total),
+            (total / 3, total),
+            (0, total - total / 5),
+            (total / 2, total / 2 + total / 7),
+            (total, total),
+        ] {
+            let kernel = || OuterToVec {
+                x,
+                y,
+                start,
+                len: end - start,
+            };
+            for (backend, got) in T::run_every_backend(kernel) {
+                let (m, n) = (x.len(), y.len());
+                let what = std::format!("outer {} {backend} {m}×{n} {start}..{end}", T::NAME);
+                assert_same(&got, &want[start..end], &what);
+            }
+        }
+    }
+
+    fn check_outer_everywhere<T: Real>() {
+        for n in lengths() {
+            for m in [0, 1, 2, 5] {
+                let (x, y) = (random::<T>(m, 12, 1 + n as u64), random::<T>(n, 12, 99));
+                check_outer(&x, &y);
+                check_outer(&y, &x);
+            }
+        }
+        // Products of special values, `-0` among the results.
+        let (x, y) = special_pairs::<T>();
+        check_outer(&x[..15], &y);
+    }
+
+    #[test]
+    fn outer_matches_the_plain_loop_f32() {
+        check_outer_everywhere::<f32>();
+    }
+
+    #[test]
+    fn outer_matches_the_plain_loop_f64() {
+        check_outer_everywhere::<f64>();
     }
 }

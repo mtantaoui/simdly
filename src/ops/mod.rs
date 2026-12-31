@@ -23,7 +23,9 @@ use cmp::{CmpElement, EqOp, GeOp, GtOp, LeOp, LtOp, NeOp};
 
 #[cfg(feature = "alloc")]
 use update::MapOp;
-use update::{AxpbyOp, AxpyOp, ClampBoundsOp, Map, MaxOp, MinOp, MulAddOp, MulAddScalarOp, Select};
+use update::{
+    AxpbyOp, AxpyOp, ClampBoundsOp, Map, MaxOp, MinOp, MulAddOp, MulAddScalarOp, Outer, Select,
+};
 
 use crate::reduce::ReduceElement;
 
@@ -79,7 +81,8 @@ pub(crate) mod sealed {
 /// # Panics
 ///
 /// Every method taking slices panics if one of them and `self` have different
-/// lengths.
+/// lengths, except [`outer_into`](Self::outer_into), which takes slices of any
+/// lengths and panics if `out` does not have the length of the product.
 pub trait SliceExt<T>: sealed::Sealed {
     /// `self[i] + rhs[i]`.
     ///
@@ -318,6 +321,44 @@ pub trait SliceExt<T>: sealed::Sealed {
     /// assert_eq!(best, [10.0, 2.0, 30.0]);
     /// ```
     fn select_assign(&mut self, mask: &[bool], other: &[T]);
+
+    /// The outer product of two vectors, of any two lengths: the row-major
+    /// `self.len() × rhs.len()` matrix whose element `(i, j)`, at index
+    /// `i · rhs.len() + j`, is `self[i] * rhs[j]`.
+    ///
+    /// Each element is one product, correctly rounded, so the results are the
+    /// same on every backend. To add a multiple of an outer product to a matrix,
+    /// see `matrix::gemm`.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let a = [1.0_f32, 2.0];
+    /// assert_eq!(a.outer(&[3.0, 4.0, 5.0]), [3.0, 4.0, 5.0,
+    ///                                        6.0, 8.0, 10.0]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `self.len() * rhs.len()` overflows `usize`, or the matrix does not
+    /// fit in memory.
+    #[cfg(feature = "alloc")]
+    fn outer(&self, rhs: &[T]) -> Vec<T>;
+
+    /// `outer` into `out`, which is only written.
+    ///
+    /// ```
+    /// use simdly::SliceExt;
+    ///
+    /// let mut out = [0.0_f64; 4];
+    /// [1.0, 2.0].outer_into(&[3.0, 4.0], &mut out);
+    /// assert_eq!(out, [3.0, 4.0, 6.0, 8.0]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `out.len() != self.len() * rhs.len()`.
+    fn outer_into(&self, rhs: &[T], out: &mut [T]);
 
     /// `out[i] = self[i] < rhs[i]`.
     fn less_into(&self, rhs: &[T], out: &mut [bool]);
@@ -571,6 +612,18 @@ macro_rules! impl_slice_ext {
                     <$T>::run(Select::new(self, mask, other));
                 }
 
+                #[cfg(feature = "alloc")]
+                #[inline]
+                fn outer(&self, rhs: &[$T]) -> Vec<$T> {
+                    outer_to_vec(self, rhs)
+                }
+
+                #[inline]
+                fn outer_into(&self, rhs: &[$T], out: &mut [$T]) {
+                    check_outer(self.len(), rhs.len(), out.len());
+                    <$T>::run(Outer::new(self, rhs, 0, as_uninit(out)));
+                }
+
                 #[inline]
                 fn less_into(&self, rhs: &[$T], out: &mut [bool]) {
                     <$T>::cmp_uninit::<LtOp>(self, rhs, as_uninit(out));
@@ -689,10 +742,35 @@ fn map_to_vec<Op: MapOp<N, 0>, T: ReduceElement, const N: usize>(src: [&[T]; N])
     out
 }
 
-/// `out` as the kernels take it. They only write initialised `bool`s.
-fn as_uninit(out: &mut [bool]) -> &mut [MaybeUninit<bool>] {
+#[cfg(feature = "alloc")]
+fn outer_to_vec<T: ReduceElement>(x: &[T], y: &[T]) -> Vec<T> {
+    let len = outer_len(x.len(), y.len());
+    let mut out = Vec::with_capacity(len);
+    T::run(Outer::new(x, y, 0, &mut out.spare_capacity_mut()[..len]));
+    // SAFETY: the kernel initialised the first `len` elements.
+    unsafe { out.set_len(len) };
+    out
+}
+
+/// `m · n`, the length of an outer product.
+#[track_caller]
+fn outer_len(m: usize, n: usize) -> usize {
+    m.checked_mul(n).expect("matrix size overflows usize")
+}
+
+#[track_caller]
+fn check_outer(m: usize, n: usize, out: usize) {
+    assert_eq!(
+        out,
+        outer_len(m, n),
+        "length mismatch: out has {out} elements, the outer product {m} × {n}"
+    );
+}
+
+/// `out` as the kernels take it. They only write initialised values.
+fn as_uninit<T>(out: &mut [T]) -> &mut [MaybeUninit<T>] {
     let (ptr, len) = (out.as_mut_ptr().cast(), out.len());
-    // SAFETY: `MaybeUninit<bool>` has the layout of `bool`. This crate's
+    // SAFETY: `MaybeUninit<T>` has the layout of `T`. This crate's
     // kernels never write an uninitialised value through it.
     unsafe { core::slice::from_raw_parts_mut(ptr, len) }
 }
@@ -805,6 +883,27 @@ mod tests {
             run(&|y| y.select_assign(&[true, false, true], &x)),
             [1.0, 20.0, 3.0]
         );
+    }
+
+    #[test]
+    fn public_outer() {
+        let (x, y) = ([1.0_f64, -2.0], [3.0, 0.0, 5.0]);
+        let want = [3.0, 0.0, 5.0, -6.0, -0.0, -10.0];
+        let mut out = [f64::NAN; 6];
+        x.outer_into(&y, &mut out);
+        assert_eq!(out.map(f64::to_bits), want.map(f64::to_bits));
+        #[cfg(feature = "alloc")]
+        {
+            assert_eq!(x.outer(&y), want);
+            assert!(x.outer(&[]).is_empty());
+            assert!([].outer(&y).is_empty());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn outer_into_wrong_length_panics() {
+        [1.0_f32; 2].outer_into(&[1.0; 3], &mut [0.0; 5]);
     }
 
     /// The `_into` comparisons, against the operators.

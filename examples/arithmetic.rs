@@ -40,6 +40,10 @@ fn main() {
     y.max_assign(&[4.0, 2.0, 1.0]);
     println!("max       = {y:?}");
 
+    // Every product of an element of one slice and one of another: a 2 × 3
+    // matrix, row by row.
+    println!("\nouter     = {:?}", [1.0_f64, 10.0].outer(&x));
+
     // `f64` works the same way.
     let x = vec![0.1_f64, 0.2, 0.3];
     println!("\nf64: {x:?} + {x:?} = {:?}", x.add(&x));

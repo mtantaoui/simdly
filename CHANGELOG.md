@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `min_assign` and `max_assign`, which ignore NaNs and order `-0 < +0`;
   - `clamp_bounds_assign`, with bounds for each element;
   - `select_assign`, which replaces the elements a mask selects;
-  - the comparisons into a slice: `less_into`, `less_scalar_into`, ….
+  - the comparisons into a slice: `less_into`, `less_scalar_into`, …;
+  - `outer` (returns a `Vec`, with `alloc`) and `outer_into`: the outer product
+    of two vectors, with the same bits on every backend.
 - `ParSliceExt`: their `par_` versions, with the same results bit for bit.
 - `SliceMath::sin_cos_into`: `sin` and `cos` in one pass, into two slices, with
   the same bits as the two functions and 1.5–1.7× faster (AVX2); and
@@ -33,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `SliceMatMul` is faster on small and medium products (AVX2): by 2–10 % from
   32 × 32 to 100 × 100, and by 5–30 % for most below. The results are the same.
+- `ParSliceMatMul` runs matrix–vector products on several threads from half of
+  `PARALLEL_MATMUL_THRESHOLD` on (a 1024 × 1024 matrix).
 
 ## [0.1.4] - 2026-12-26
 

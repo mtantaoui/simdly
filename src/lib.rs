@@ -47,6 +47,7 @@
 //! | Special and activation       | `erf` `gelu` `sigmoid` `log_sigmoid` `softplus`                           |
 //! | Reductions                   | `sum` `asum` `dot` `nrm2` `amax` `min` `max` `argmin` `argmax` ([`SliceReduce`]) |
 //! | Matrix product               | `matmul` `matmul_into` `matmul_add_into` ([`SliceMatMul`])                 |
+//! | Outer product                | `outer` `outer_into` ([`SliceExt`])                                        |
 //! | Matrix product, any layout   | `gemm` `syrk_lower` ([`matrix`])                                           |
 //!
 //! Each function's page in [`SliceMath`] gives its error bound and special
