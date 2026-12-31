@@ -481,6 +481,74 @@ fn update(c: &mut Criterion) {
     all!(f64);
 }
 
+/// Square outer products of `len` elements in all, against the nested loop.
+fn outer(c: &mut Criterion) {
+    macro_rules! bench {
+        ($T:ident) => {
+            let mut group = c.benchmark_group("outer_into");
+            for &len in LENS {
+                let n = len.isqrt();
+                assert_eq!(n * n, len);
+                let x: Vec<$T> = (0..n).map(|i| (i as f64 * 0.37).sin() as $T).collect();
+                let y: Vec<$T> = (0..n).map(|i| (i as f64 * 0.73).sin() as $T).collect();
+                let mut out = vec![0.0; len];
+                group.throughput(Throughput::Elements(len as u64));
+                let id = |name| BenchmarkId::new(format!("{name}/{}", stringify!($T)), len);
+                group.bench_function(id("simdly"), |bench| {
+                    bench.iter(|| black_box(&x[..]).outer_into(black_box(&y), black_box(&mut out)))
+                });
+                group.bench_function(id("scalar"), |bench| {
+                    bench.iter(|| outer_loop(black_box(&x), black_box(&y), black_box(&mut out)))
+                });
+                #[cfg(feature = "rayon")]
+                group.bench_function(id("par"), |bench| {
+                    bench.iter(|| {
+                        black_box(&x[..]).par_outer_into(black_box(&y), black_box(&mut out))
+                    })
+                });
+            }
+            group.finish();
+        };
+    }
+    bench!(f32);
+    bench!(f64);
+}
+
+/// Outer products of vectors of different lengths, `m × n`.
+fn outer_shapes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("outer_shapes");
+    for (m, n) in [
+        (4096, 1),
+        (1365, 3),
+        (585, 7),
+        (512, 8),
+        (132, 31),
+        (31, 132),
+        (3, 1365),
+    ] {
+        let x: Vec<f32> = (0..m).map(|i| (i as f32 * 0.37).sin()).collect();
+        let y: Vec<f32> = (0..n).map(|i| (i as f32 * 0.73).sin()).collect();
+        let mut out = vec![0.0; m * n];
+        group.throughput(Throughput::Elements(out.len() as u64));
+        let id = |name| BenchmarkId::new(name, format!("{m}x{n}"));
+        group.bench_function(id("simdly_f32"), |bench| {
+            bench.iter(|| black_box(&x[..]).outer_into(black_box(&y), black_box(&mut out)))
+        });
+        group.bench_function(id("scalar_f32"), |bench| {
+            bench.iter(|| outer_loop(black_box(&x), black_box(&y), black_box(&mut out)))
+        });
+    }
+    group.finish();
+}
+
+fn outer_loop<T: Copy + std::ops::Mul<Output = T>>(x: &[T], y: &[T], out: &mut [T]) {
+    for (row, &x) in out.chunks_exact_mut(y.len()).zip(x) {
+        for (out, &y) in row.iter_mut().zip(y) {
+            *out = x * y;
+        }
+    }
+}
+
 /// Shorter than criterion's defaults, which would take ~20 minutes here.
 fn config() -> Criterion {
     Criterion::default()
@@ -492,6 +560,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = add, sub, mul, div, scalar, update
+    targets = add, sub, mul, div, scalar, update, outer, outer_shapes
 }
 criterion_main!(benches);

@@ -30,7 +30,8 @@ use super::{MatMulElement, Product, Strategy, row_major};
 /// threads, for `[f32]` and `[f64]` (with the `rayon` feature).
 ///
 /// Products of fewer than [`PARALLEL_MATMUL_THRESHOLD`] multiply-adds
-/// (`m · k · n`) run on the calling thread. The results are the same, bit
+/// (`m · k · n`), or half as many for a matrix–vector product, run on the
+/// calling thread. The results are the same, bit
 /// for bit, as `SliceMatMul`'s, and so are the panics.
 ///
 /// ```
@@ -60,7 +61,8 @@ pub trait ParSliceMatMul<T>: crate::ops::sealed::Sealed {
 
 /// `m · k · n` above which [`ParSliceMatMul`] splits a product across
 /// threads: a 128 × 128 by 128 × 128 product. Below it, starting threads
-/// costs more than it saves.
+/// costs more than it saves. Matrix–vector products are split from half of it:
+/// each multiply-add takes longer, as it reads a new element of the matrix.
 pub const PARALLEL_MATMUL_THRESHOLD: usize = 128 * 128 * 128;
 
 /// The tiles of a matrix–vector product are multiples of this many elements
@@ -79,8 +81,12 @@ impl<T: MatMulElement> Product<'_, T> {
             Part::All => work,
             Part::Lower(_) | Part::Upper(_) => work / 2,
         };
+        let threshold = match self.strategy {
+            Strategy::Row | Strategy::Column => PARALLEL_MATMUL_THRESHOLD / 2,
+            Strategy::Packed(_) => PARALLEL_MATMUL_THRESHOLD,
+        };
         let threads = rayon::current_num_threads();
-        if threads == 1 || work <= PARALLEL_MATMUL_THRESHOLD {
+        if threads == 1 || work <= threshold {
             return self.run();
         }
         let tasks = threads * TASKS_PER_THREAD;
@@ -448,6 +454,18 @@ mod tests {
         syrk_lower(0.3, a, 1.5, MatMut::row_major(&mut serial, n, n));
         par_syrk_lower(0.3, a, 1.5, MatMut::row_major(&mut parallel, n, n));
         assert_same(&parallel, &serial, "par_syrk_lower");
+    }
+
+    /// Matrix–vector products on both sides of their own threshold.
+    #[test]
+    fn par_matrix_vector_matches_serial() {
+        let below = (PARALLEL_MATMUL_THRESHOLD / 2).isqrt();
+        for n in [below, below + 1] {
+            let (a, x) = (random(n * n, 10), random(n, 11));
+            let what = std::format!("{n}×{n}");
+            assert_same(&a.par_matmul(&x, n, n, 1), &a.matmul(&x, n, n, 1), &what);
+            assert_same(&x.par_matmul(&a, 1, n, n), &x.matmul(&a, 1, n, n), &what);
+        }
     }
 
     #[test]

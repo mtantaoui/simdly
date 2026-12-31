@@ -129,7 +129,8 @@ pub fn syrk_lower<T: MatElement>(alpha: T, a: MatRef<'_, T>, beta: T, c: MatMut<
 
 /// [`gemm`] on several threads (with the `rayon` feature), for products of
 /// more than [`PARALLEL_MATMUL_THRESHOLD`](crate::PARALLEL_MATMUL_THRESHOLD)
-/// multiply-adds. The results are the same, bit for bit.
+/// multiply-adds, or half as many for a matrix–vector product. The results are
+/// the same, bit for bit.
 ///
 /// ```
 /// use simdly::matrix::{MatMut, MatRef, par_gemm};

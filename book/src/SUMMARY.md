@@ -32,6 +32,7 @@
 - [Multiply-add, bounds and masks](./functions/updates.md)
 - [Matrix product `matmul`](./functions/matmul.md)
 - [Matrix products on views: `gemm` and `syrk_lower`](./functions/matrix.md)
+- [Outer product `outer`](./functions/outer.md)
 - [Reductions: sums, norms and extremes](./functions/reductions.md)
 - [Logistic function `sigmoid`](./functions/sigmoid.md)
 - [`softplus` and `log_sigmoid`](./functions/softplus.md)
